@@ -378,6 +378,24 @@ class PiExecutor:
             "projects": self._registry.names(),
         }
 
+    def register_project(self, project: CodeProject) -> None:
+        """Add *project* to the live registry and ``settings.code_projects``."""
+        project.validate()
+        self._registry.register(project)
+        entry: dict[str, Any] = {
+            "path": str(project.path),
+            "default_branch": project.default_branch,
+        }
+        if project.test_cmd:
+            entry["test_cmd"] = project.test_cmd
+        if project.provider:
+            entry["provider"] = project.provider
+        if project.model:
+            entry["model"] = project.model
+        if project.tools:
+            entry["tools"] = project.tools
+        self._settings.code_projects[project.name] = entry
+
     # ------------------------------------------------------------------
     # Internal helpers
     # ------------------------------------------------------------------

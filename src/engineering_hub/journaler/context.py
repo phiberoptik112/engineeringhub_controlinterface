@@ -36,6 +36,12 @@ from engineering_hub.journaler.task_resolution import (
     normalize_task_key,
     text_mentions_task,
 )
+from engineering_hub.journaler.topic_finder import format_pending_summary
+from engineering_hub.journaler.topic_taxonomy import (
+    confirmed_topic_query,
+    format_confirmed_topics_markdown,
+    load_taxonomy,
+)
 
 if TYPE_CHECKING:
     from engineering_hub.memory.service import MemoryService
@@ -1007,6 +1013,16 @@ class JournalContext:
             lines.append(topic_hints)
             lines.append("")
 
+        confirmed_topics = self._format_confirmed_topics()
+        if confirmed_topics:
+            lines.append(confirmed_topics.rstrip())
+            lines.append("")
+
+        pending_finder = format_pending_summary(self.state_dir)
+        if pending_finder:
+            lines.append(pending_finder.rstrip())
+            lines.append("")
+
         if s.pending_tasks:
             lines.append("### Pending Tasks")
             for task in s.pending_tasks[:15]:
@@ -1083,17 +1099,6 @@ class JournalContext:
                     if len(day_entries) > 5:
                         lines.append(f"  _(+ {len(day_entries) - 5} more entries)_")
                 lines.append("")
-
-        if s.recurring_topics:
-            lines.append("### Cross-Journal Content Trends")
-            for topic in s.recurring_topics[:10]:
-                days = topic.get("days_seen", 1)
-                last = topic.get("last_seen", "")
-                lines.append(
-                    f"- **{topic.get('topic', '')}** "
-                    f"_(seen {days}d, last {last})_"
-                )
-            lines.append("")
 
         if s.active_roam_nodes:
             lines.append("### Active Project Notes")
@@ -1198,8 +1203,8 @@ class JournalContext:
 
     def get_briefing_context(self) -> str:
         """Richer context for morning briefings — includes multi-day journal
-        thread, recurring topics, active roam nodes, stale tasks, yesterday's
-        full activity, pending items, and unreviewed agent outputs.
+        thread, confirmed Topic Finder taxonomy, active roam nodes, stale tasks,
+        yesterday's full activity, pending items, and unreviewed agent outputs.
 
         Targeted at ~12 000 tokens to support verbose briefing generation.
         """
@@ -1213,6 +1218,16 @@ class JournalContext:
         pq = self._format_pending_queue_for_briefing()
         if pq:
             lines.append(pq)
+
+        confirmed_topics = self._format_confirmed_topics()
+        if confirmed_topics:
+            lines.append(confirmed_topics.rstrip())
+            lines.append("")
+
+        pending_finder = format_pending_summary(self.state_dir)
+        if pending_finder:
+            lines.append(pending_finder.rstrip())
+            lines.append("")
 
         # Yesterday's journal: scan yesterday's file directly for full content
         yesterday = date.today() - timedelta(days=1)
@@ -1278,48 +1293,33 @@ class JournalContext:
                         )
                 lines.append("")
 
-        # Recurring topics across multiple days
-        if s.recurring_topics:
-            lines.append("### Cross-Journal Content Trends")
-            for topic in s.recurring_topics[:10]:
-                days = topic.get("days_seen", 1)
-                count = topic.get("count", 1)
-                last = topic.get("last_seen", "")
-                lines.append(
-                    f"- **{topic.get('topic', '')}** "
-                    f"_(seen on {days} days, {count} mentions, last {last})_"
-                )
-            lines.append("")
-
-        # Continuing threads: semantic match across recent daily summaries
-        if self.memory_service and s.recurring_topics:
+        # Continuing threads: semantic match on user-confirmed taxonomy names
+        taxonomy = load_taxonomy(self.state_dir)
+        topic_query = confirmed_topic_query(taxonomy)
+        if self.memory_service and topic_query:
             try:
-                topic_query = " ".join(
-                    t.get("topic", "") for t in s.recurring_topics[:5]
-                ).strip()
-                if topic_query:
-                    hits = self.memory_service.search(
-                        topic_query,
-                        source="journaler",
-                        k=5,
-                        threshold=0.50,
+                hits = self.memory_service.search(
+                    topic_query,
+                    source="journaler",
+                    k=5,
+                    threshold=0.50,
+                )
+                if hits:
+                    lines.append("### Continuing Threads")
+                    lines.append(
+                        "_Conversations from past sessions that overlap with "
+                        "confirmed topics — threads worth revisiting._"
                     )
-                    if hits:
-                        lines.append("### Continuing Threads")
+                    lines.append("")
+                    for hit in hits[:5]:
+                        date_str = (hit.created_at or "")[:10]
+                        excerpt = hit.content[:300].replace("\n", " ").strip()
+                        if len(hit.content) > 300:
+                            excerpt += "..."
                         lines.append(
-                            "_Conversations from past sessions that overlap with "
-                            "today's recurring topics — threads worth revisiting._"
+                            f"- **{date_str}** _{hit.similarity:.0%} match_: {excerpt}"
                         )
-                        lines.append("")
-                        for hit in hits[:5]:
-                            date_str = (hit.created_at or "")[:10]
-                            excerpt = hit.content[:300].replace("\n", " ").strip()
-                            if len(hit.content) > 300:
-                                excerpt += "..."
-                            lines.append(
-                                f"- **{date_str}** _{hit.similarity:.0%} match_: {excerpt}"
-                            )
-                        lines.append("")
+                    lines.append("")
             except Exception as exc:
                 logger.warning("Continuing threads search failed (non-fatal): %s", exc)
 
@@ -1383,6 +1383,10 @@ class JournalContext:
 
         return "\n".join(lines)
 
+    def _format_confirmed_topics(self) -> str:
+        """Load the durable taxonomy for context injection (may be empty)."""
+        return format_confirmed_topics_markdown(load_taxonomy(self.state_dir))
+
     # ------------------------------------------------------------------
     # Topic / node analysis helpers
     # ------------------------------------------------------------------
@@ -1409,12 +1413,18 @@ class JournalContext:
                 ]
                 for candidate in candidates:
                     normalized = candidate.strip().lower().rstrip(".")
+                    normalized = re.sub(r"\s+:[\w:@]+:\s*$", "", normalized).strip()
                     if not normalized:
                         continue
-                    # Skip generic catch-all headings that are not meaningful.
+                    # Skip generic catch-all and agent-managed headings.
                     if normalized in {
                         "notes", "tasks", "overnight agent tasks", "log",
                         "meetings", "todo", "done", "agenda",
+                        "topic finder", "topic map", "topic hints",
+                        "morning briefing", "discussion briefing", "daily summary",
+                        "agent conversation", "completed agent tasks",
+                        "pending agent tasks", "timesheet",
+                        "journaler cross-references",
                     }:
                         continue
                     topic_count[normalized] += 1

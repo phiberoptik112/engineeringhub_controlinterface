@@ -27,6 +27,7 @@ from engineering_hub.code.pi_executor import (
 from engineering_hub.code.project_registry import (
     CodeProjectError,
     CodeProjectRegistry,
+    UnknownCodeProjectError,
 )
 from engineering_hub.config.settings import Settings
 from engineering_hub.core.constants import AgentType
@@ -153,12 +154,21 @@ class TestCodeProjectRegistry:
         assert registry.names() == ["myrepo"]
         assert len(registry) == 1
 
+    def test_resolve_none_raises_unknown(self) -> None:
+        registry = CodeProjectRegistry({})
+        with pytest.raises(UnknownCodeProjectError) as exc:
+            registry.resolve(None)
+        assert exc.value.project_id is None
+        assert "None" in str(exc.value)
+
     def test_resolve_unknown_raises_with_names(self, tmp_path: Path) -> None:
         repo = _make_git_repo(tmp_path)
         registry = CodeProjectRegistry({"myrepo": {"path": str(repo)}})
-        with pytest.raises(CodeProjectError) as exc:
+        with pytest.raises(UnknownCodeProjectError) as exc:
             registry.resolve("nope")
         assert "myrepo" in str(exc.value)
+        assert exc.value.project_id == "nope"
+        assert "myrepo" in exc.value.registered
 
     def test_resolve_missing_path_raises(self, tmp_path: Path) -> None:
         registry = CodeProjectRegistry(
@@ -307,6 +317,18 @@ class TestPiExecutorRun:
         assert result.success is False
         assert "Unknown code project" in (result.error_message or "")
 
+    def test_execute_task_none_project_fails(self, tmp_path: Path) -> None:
+        repo = _make_git_repo(tmp_path)
+        settings = _settings_for(repo)
+        executor = PiExecutor(settings, CodeProjectRegistry(settings.code_projects))
+
+        result = executor.execute_task(
+            _code_task(None), briefing="", output_dir=tmp_path
+        )
+        assert result.success is False
+        assert "Unknown code project 'None'" in (result.error_message or "")
+        assert "myrepo" in (result.error_message or "")
+
     def test_execute_task_success_with_mocked_pi(self, tmp_path: Path) -> None:
         repo = _make_git_repo(tmp_path)
         settings = _settings_for(repo)
@@ -389,13 +411,17 @@ class TestPiExecutorRun:
 
 
 class _StubPiExecutor:
-    def __init__(self, result: TaskResult) -> None:
+    def __init__(self, result: TaskResult, projects: list[str] | None = None) -> None:
         self.result = result
         self.calls: list[dict] = []
+        self._projects = projects or []
 
     def execute_task(self, task, briefing, *, mode="implement", output_dir=None):
         self.calls.append({"task": task, "briefing": briefing, "mode": mode})
         return self.result
+
+    def status(self) -> dict:
+        return {"projects": list(self._projects)}
 
 
 def _make_delegator(pi_executor):
@@ -452,6 +478,19 @@ class TestDelegatorRouting:
         delegator = _make_delegator(None)
         out = delegator.delegate("code-engineer", "x", project_id="myrepo")
         assert "no code projects" in out.lower()
+
+    def test_code_project_names_from_executor(self, tmp_path: Path) -> None:
+        task = _code_task("myrepo")
+        stub = _StubPiExecutor(
+            TaskResult(task=task, success=True, agent_response="ok"),
+            projects=["myrepo", "other"],
+        )
+        delegator = _make_delegator(stub)
+        assert delegator.code_project_names() == ["myrepo", "other"]
+
+    def test_code_project_names_empty_without_executor(self) -> None:
+        delegator = _make_delegator(None)
+        assert delegator.code_project_names() == []
 
 
 # ---------------------------------------------------------------------------

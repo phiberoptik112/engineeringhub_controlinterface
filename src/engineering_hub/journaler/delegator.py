@@ -41,13 +41,15 @@ from pydantic import SecretStr
 
 from engineering_hub.agents.registry import AgentRegistry, ModelClass
 from engineering_hub.agents.worker import AgentWorker
+from engineering_hub.code.pi_executor import PiExecutor, build_pi_executor
+from engineering_hub.code.project_registry import CodeProject, CodeProjectError
 from engineering_hub.core.constants import AgentType
 from engineering_hub.core.models import ParsedTask, TaskStatus
 from engineering_hub.journaler.org_writer import add_todo_to_journal
 from engineering_hub.journaler.thinking import strip_think_blocks
 
 if TYPE_CHECKING:
-    from engineering_hub.code.pi_executor import PiExecutor
+    from engineering_hub.config.settings import Settings
 
 logger = logging.getLogger(__name__)
 
@@ -599,6 +601,40 @@ class AgentDelegator:
                 f"The Orchestrator will pick it up on the next scan."
             )
         return f"Failed to write task to journal: {msg}"
+
+    def code_project_names(self) -> list[str]:
+        """Return registered ``code_projects`` ids, or an empty list."""
+        if self._pi_executor is None:
+            return []
+        status = self._pi_executor.status()
+        projects = status.get("projects") or []
+        return [str(name) for name in projects]
+
+    def register_code_project(
+        self,
+        project: CodeProject,
+        *,
+        settings: "Settings | None" = None,
+    ) -> None:
+        """Attach *project* to the live Pi executor (creating one if needed)."""
+        if settings is not None:
+            settings.code_projects[project.name] = {
+                "path": str(project.path),
+                "default_branch": project.default_branch,
+            }
+        if self._pi_executor is None:
+            if settings is None:
+                raise CodeProjectError(
+                    "Cannot register a code project: no Pi executor is attached."
+                )
+            executor = build_pi_executor(settings)
+            if executor is None:
+                raise CodeProjectError(
+                    f"Failed to enable code-engineer after registering '{project.name}'."
+                )
+            self._pi_executor = executor
+            return
+        self._pi_executor.register_project(project)
 
     def resolve_agent_type(self, name: str) -> str | None:
         """Return the canonical agent type string for a given name/alias, or None."""

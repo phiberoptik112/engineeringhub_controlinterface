@@ -292,6 +292,9 @@ mlx_server:
 # project id used in tasks:  /agent code-engineer <task> --project myrepo
 # or an org task:  - [ ] @code-engineer: <task> [[project/myrepo]]
 #
+# Chat-created projects (recovery picker `n`/`s`, or `/project new` / `/project scratch`)
+# are written to code_projects.local.yaml next to this file and merged on load.
+#
 # code_projects:
 #   myrepo:
 #     path: "~/dev/myrepo"
@@ -409,8 +412,9 @@ mlx_server:
 #   # coordination_scan_enabled: false
 #   # coordination_scan_interval_min: 0    # 0 = disabled; e.g. 240 = every 4h
 #
-#   # Proactive topic scout: MLX one-shot when a scan tick detects journal changes
-#   # proactive_topic_scout_enabled: true
+#   # Proactive topic scout: MLX one-shot when a scan tick detects journal changes.
+#   # Off by default — Topic Finder is the interactive classification path.
+#   # proactive_topic_scout_enabled: false
 #   # proactive_topic_scout_max_tokens: 512
 #
 #   # Background agent work loop: extracts tasks from briefings, delegates via
@@ -441,9 +445,28 @@ mlx_server:
 #   #   - "Pending Agent Tasks"
 #   #   - "Timesheet"
 #   #   - "Journaler Cross-References"
+#   #   - "Morning Briefing"
+#   #   - "Discussion Briefing"
+#   #   - "Daily Summary"
+#   #   - "Topic Hints"
+#   #   - "Topic Finder"
+#   #   - "Topic Map"
 #   # task_integrator_max_questions: 3         # interview questions per topic
 #   # task_integrator_weekdays_only: true      # only queue approved tasks Mon-Fri
 #   # task_integrator_max_tokens: 1024         # model budget per interview/resolution call
+#
+#   # Topic Finder: slow inline classification of journal themes. Reads today's
+#   # note (minus agent-managed sections), asks under "* Topic Finder" which
+#   # content belongs to which topic (kind: work/project/life/personal/meta),
+#   # and writes confirmed taxonomy to .journaler/topics.yaml plus "* Topic Map".
+#   # Heuristic heading-frequency clusters are silent seeds only — they are not
+#   # injected as facts. Run a cycle on demand with /topics find (or /topics).
+#   # topic_finder_enabled: false              # off by default; opt in to activate
+#   # topic_finder_interval_min: 30            # slow conversation; one open interview at a time
+#   # topic_finder_conversation_section: "Topic Finder"
+#   # topic_finder_map_section: "Topic Map"
+#   # topic_finder_max_questions: 2
+#   # topic_finder_max_tokens: 1024
 #
 #   # Daily conversation summary (end-of-day archive + /summarize command)
 #   end_of_day_time: "15:30"     # local time (HH:MM); default 15:30
@@ -455,8 +478,8 @@ mlx_server:
 #   # bumps are ignored. "Significant changes" logs are journal + pending-tasks + outputs only.
 #   # scan_org_roam_tree: true
 #   # watch_dirs: []             # extra org directories to rglob, e.g. ["~/org-roam/projects"]
-#   # journal_lookback_days: 30  # daily journal files within this many days (with cap)
-#   # journal_max_files: 30      # max recent daily journal files to parse for context/tasks
+#   # journal_lookback_days: 5   # daily journal files within this many days (with cap)
+#   # journal_max_files: 5       # max recent daily journal files to parse for context/tasks
 #   # roam_task_lookback_days: 14   # roam project notes scanned for checkboxes/tasks
 #   # roam_task_max_files: 30
 #   # prose_completion_detection: true  # treat prose "finished X" as task completion

@@ -15,6 +15,8 @@ Slash commands (parsed before reaching the LLM):
         Delegate a task to a named agent and return the result inline.
         Default backend follows journaler.agent_backend (defaults to mlx).
     Falls back to writing to the journal if no delegator is configured.
+    /project [list|new <name> <path> [--git-init]|scratch [name]]
+        List or register code-engineer repos; scratch creates a git dir for drafting.
     /skills
         List available agent delegation skills.
     /history [--agent <type>] [--backend mlx|claude] <query>
@@ -38,14 +40,21 @@ import re
 import shlex
 import threading
 import time
+from collections.abc import Callable
 from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from engineering_hub.config.loader import find_config_file
 from engineering_hub.journaler.chat_router import route_natural_language_task
+from engineering_hub.journaler.code_project_recovery import (
+    CodeProjectRecovery,
+    recover_unknown_code_project,
+)
 from engineering_hub.journaler.model_profiles import journaler_slash_model_command
 from engineering_hub.journaler.org_writer import add_todo_to_journal
+from engineering_hub.journaler.project_slash import handle_project_slash_command
 from engineering_hub.journaler.session_retrieval import (
     format_past_session_block,
     retrieve_past_sessions,
@@ -101,6 +110,7 @@ class ChatServer:
         model_context: JournalerChatModelContext | None = None,
         pending_tasks_file: Path | None = None,
         task_integrator: object | None = None,
+        topic_finder: object | None = None,
     ) -> None:
         self.engine = engine
         self.context = context
@@ -110,6 +120,7 @@ class ChatServer:
         self.delegator = delegator
         self.model_context = model_context
         self.task_integrator = task_integrator
+        self.topic_finder = topic_finder
         self.pending_tasks_file = (
             pending_tasks_file.expanduser().resolve()
             if pending_tasks_file is not None
@@ -128,6 +139,7 @@ class ChatServer:
             self.model_context,
             self.pending_tasks_file,
             self.task_integrator,
+            self.topic_finder,
         )
         self._server = ThreadingHTTPServer((self.host, self.port), handler)
         self._thread = threading.Thread(
@@ -152,6 +164,7 @@ def _make_handler(
     model_context: JournalerChatModelContext | None = None,
     pending_tasks_file: Path | None = None,
     task_integrator: object | None = None,
+    topic_finder: object | None = None,
 ) -> type[BaseHTTPRequestHandler]:
     """Create a request handler class with access to the engine and context."""
 
@@ -209,9 +222,23 @@ def _make_handler(
                             delegator=delegator,
                         )
                 elif mlow.startswith("/agent "):
-                    response = _handle_agent_command(
+                    response = run_agent_command(
                         message, delegator, context, engine=engine
                     )
+                elif mlow == "/project" or mlow.startswith("/project "):
+                    settings_obj = (
+                        model_context.settings if model_context is not None else None
+                    )
+                    if settings_obj is None:
+                        response = "/project requires workspace settings on this server."
+                    else:
+                        response = handle_project_slash_command(
+                            message,
+                            settings=settings_obj,
+                            delegator=delegator,
+                            config_path=find_config_file(),
+                            workspace_dir=context.workspace_dir,
+                        )
                 elif mlow.startswith("/pipeline "):
                     response = _handle_pipeline_command(
                         message, delegator, context, engine=engine
@@ -232,6 +259,24 @@ def _make_handler(
                     else:
                         result = task_integrator.run_cycle()
                         response = result.summary()
+                elif mlow == "/topics" or mlow.startswith("/topics "):
+                    if topic_finder is None:
+                        response = (
+                            "Topic Finder is not available on this server instance."
+                        )
+                    elif mlow.strip() in ("/topics", "/topics status"):
+                        response = topic_finder.status_summary()
+                    elif mlow.strip() == "/topics find":
+                        from engineering_hub.journaler.topic_finder import (
+                            heuristic_seeds_from_context,
+                        )
+
+                        result = topic_finder.run_cycle(
+                            heuristic_seeds=heuristic_seeds_from_context(context)
+                        )
+                        response = result.summary()
+                    else:
+                        response = "Usage: /topics [find|status]"
                 elif mlow.startswith("/history"):
                     response = _handle_history_command(
                         message, delegator, context, engine=engine
@@ -295,7 +340,7 @@ def _make_handler(
                             delegator=delegator,
                             mode=mode,
                             pending_tasks_file=resolved_pending,
-                            run_agent_command=lambda cmd: _handle_agent_command(
+                            run_agent_command=lambda cmd: run_agent_command(
                                 cmd, delegator, context, engine=engine
                             ),
                         )
@@ -321,7 +366,7 @@ def _make_handler(
                                 "Executing confirmed DISPATCH sentinel from LLM: %s",
                                 dispatch_cmd[:80],
                             )
-                            agent_result = _handle_agent_command(
+                            agent_result = run_agent_command(
                                 dispatch_cmd, delegator, context, engine=engine
                             )
                             engine.inject_turn(
@@ -465,6 +510,43 @@ def _message_confirms_dispatch(message: str) -> bool:
     return bool(_DISPATCH_CONFIRM_RE.search(message))
 
 
+def run_agent_command(
+    message: str,
+    delegator: AgentDelegator | None,
+    context: JournalContext,
+    engine: ConversationEngine | None = None,
+    *,
+    choose_project: Callable[[CodeProjectRecovery], str | None] | None = None,
+    on_retry: Callable[[str], None] | None = None,
+) -> str:
+    """Execute ``/agent`` and recover when code-engineer is missing a project.
+
+    Interactive chat passes ``choose_project`` so the user can pick a registered
+    ``code_projects`` id and retry. HTTP / TUI omit it and receive a retry hint
+    in the result text instead of blocking on stdin.
+    """
+    result = _handle_agent_command(message, delegator, context, engine=engine)
+    return recover_unknown_code_project(
+        agent_cmd=message,
+        result=result,
+        registered=_code_project_names(delegator),
+        run_agent=lambda cmd: _handle_agent_command(
+            cmd, delegator, context, engine=engine
+        ),
+        choose_project=choose_project,
+        on_retry=on_retry,
+    )
+
+
+def _code_project_names(delegator: AgentDelegator | None) -> list[str]:
+    if delegator is None:
+        return []
+    names = getattr(delegator, "code_project_names", None)
+    if callable(names):
+        return list(names())
+    return []
+
+
 def _handle_agent_command(
     message: str,
     delegator: AgentDelegator | None,
@@ -481,7 +563,7 @@ def _handle_agent_command(
             "Usage: `/agent <type> <description> [--project <id>] "
             "[--backend mlx|claude] [--web|--no-web]`\n\n"
             "Types: research, technical-writer, standards-checker, technical-reviewer, "
-            "weekly-reviewer"
+            "weekly-reviewer, latex-writer, code-engineer, blender, …"
         )
 
     agent_type = m.group("agent_type").lower()

@@ -8,6 +8,11 @@ import yaml
 from pydantic import Field, SecretStr
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
+from engineering_hub.code.project_setup import (
+    load_code_projects_overlay,
+    overlay_path_for_config,
+)
+
 # Default category-to-agent mapping for journal mode
 DEFAULT_JOURNAL_CATEGORIES: dict[str, str] = {
     "Project Work to-do": "research",
@@ -17,6 +22,12 @@ DEFAULT_JOURNAL_CATEGORIES: dict[str, str] = {
 }
 
 logger = logging.getLogger(__name__)
+
+
+def _merge_code_projects_overlay(config_path: Path) -> dict[str, dict[str, Any]]:
+    """Load ``code_projects.local.yaml`` beside *config_path*, if present."""
+    overlay_path = overlay_path_for_config(config_path, config_path.parent)
+    return load_code_projects_overlay(overlay_path)
 
 
 class Settings(BaseSettings):
@@ -458,8 +469,8 @@ class Settings(BaseSettings):
         description="Interval in minutes between coordination scans (0 = disabled)",
     )
     journaler_proactive_topic_scout_enabled: bool = Field(
-        default=True,
-        description="Run a one-shot MLX topic scout when a scan tick detects significant journal changes",
+        default=False,
+        description="Run a one-shot MLX topic scout when a scan tick detects significant journal changes (off by default; Topic Finder is the interactive path)",
     )
     journaler_proactive_topic_scout_max_tokens: int = Field(
         default=512,
@@ -527,6 +538,10 @@ class Settings(BaseSettings):
             "Journaler Cross-References",
             "Morning Briefing",
             "Discussion Briefing",
+            "Daily Summary",
+            "Topic Hints",
+            "Topic Finder",
+            "Topic Map",
         ],
         description="Daily-journal headings the Task-Integrator must not read as intake (agent-managed sections)",
     )
@@ -544,6 +559,36 @@ class Settings(BaseSettings):
         default=1024,
         ge=128,
         description="Max tokens for Task-Integrator interview/resolution model calls",
+    )
+
+    # Topic Finder: slow inline classification loop over the daily journal
+    journaler_topic_finder_enabled: bool = Field(
+        default=False,
+        description="Enable the Topic Finder loop that interviews the user inline to classify journal themes",
+    )
+    journaler_topic_finder_interval_min: int = Field(
+        default=30,
+        ge=5,
+        description="Interval in minutes between Topic Finder cycles",
+    )
+    journaler_topic_finder_conversation_section: str = Field(
+        default="Topic Finder",
+        description="Daily-journal heading where the Topic Finder writes classification questions",
+    )
+    journaler_topic_finder_map_section: str = Field(
+        default="Topic Map",
+        description="Daily-journal heading where confirmed topic attachments are upserted",
+    )
+    journaler_topic_finder_max_questions: int = Field(
+        default=2,
+        ge=1,
+        le=10,
+        description="Maximum interview questions the Topic Finder asks per cycle",
+    )
+    journaler_topic_finder_max_tokens: int = Field(
+        default=1024,
+        ge=128,
+        description="Max tokens for Topic Finder interview/resolution model calls",
     )
 
     journaler_chat_enabled: bool = Field(
@@ -664,12 +709,12 @@ class Settings(BaseSettings):
         description="Extra org directories to include in Journaler scans (rglob *.org)",
     )
     journaler_journal_lookback_days: int = Field(
-        default=30,
+        default=5,
         ge=0,
         description="Include daily journal files from the last N calendar days (with journal_max_files cap)",
     )
     journaler_journal_max_files: int = Field(
-        default=30,
+        default=5,
         ge=1,
         description="Max number of recent daily journal files to parse for context/tasks",
     )
@@ -1211,7 +1256,12 @@ class Settings(BaseSettings):
                     flat_config["pi_offline"] = pi["offline"]
 
         if isinstance(config.get("code_projects"), dict):
-            flat_config["code_projects"] = config["code_projects"]
+            flat_config["code_projects"] = dict(config["code_projects"])
+        overlay = _merge_code_projects_overlay(config_path)
+        if overlay:
+            merged = dict(flat_config.get("code_projects") or {})
+            merged.update(overlay)
+            flat_config["code_projects"] = merged
 
         if "llm_provider" in config:
             flat_config["llm_provider"] = config["llm_provider"]
@@ -1367,6 +1417,30 @@ class Settings(BaseSettings):
             if j.get("task_integrator_max_tokens") is not None:
                 flat_config["journaler_task_integrator_max_tokens"] = int(
                     j["task_integrator_max_tokens"]
+                )
+            if j.get("topic_finder_enabled") is not None:
+                flat_config["journaler_topic_finder_enabled"] = bool(
+                    j["topic_finder_enabled"]
+                )
+            if j.get("topic_finder_interval_min") is not None:
+                flat_config["journaler_topic_finder_interval_min"] = int(
+                    j["topic_finder_interval_min"]
+                )
+            if j.get("topic_finder_conversation_section"):
+                flat_config["journaler_topic_finder_conversation_section"] = str(
+                    j["topic_finder_conversation_section"]
+                )
+            if j.get("topic_finder_map_section"):
+                flat_config["journaler_topic_finder_map_section"] = str(
+                    j["topic_finder_map_section"]
+                )
+            if j.get("topic_finder_max_questions") is not None:
+                flat_config["journaler_topic_finder_max_questions"] = int(
+                    j["topic_finder_max_questions"]
+                )
+            if j.get("topic_finder_max_tokens") is not None:
+                flat_config["journaler_topic_finder_max_tokens"] = int(
+                    j["topic_finder_max_tokens"]
                 )
             if j.get("chat_enabled") is not None:
                 flat_config["journaler_chat_enabled"] = j["chat_enabled"]

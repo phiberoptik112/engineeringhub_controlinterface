@@ -179,6 +179,7 @@ In **`journaler chat`**, **`/export`** uses the same export pipeline as the CLI;
 
 ```
 /load path/to/file.md           Load a single file
+/load "/path/with spaces/file.docx"  Paths with spaces (quotes optional)
 /load path/to/dir/              Load all supported files in a directory
 /load path/to/dir/ -r           Load recursively
 /load_recent                    Load the most recently created files across the workspace (default 5)
@@ -303,7 +304,8 @@ The Journaler is a persistent daemon that runs a local ~32B model on Apple Silic
 - **Loads agent personas** from `skills/*.yaml`: a concise **skills block** (display name, description, when-to-use, example `/agent` lines) is appended to the system prompt for **both** `journaler start` and **`journaler chat`**. On the daemon, each scheduled org-roam scan refreshes the rolling context snapshot **and re-attaches** that skills block so personas are not dropped mid-run
 - **Uses** `journaler.agent_backend`, optional `journaler.skills_dir`, and optional `journaler.anthropic_api_key` (else `anthropic.api_key` / `ENGINEERING_HUB_ANTHROPIC_API_KEY`) for delegation — same resolution for daemon and interactive chat
 - **Generates** a morning briefing at a configurable time (default 9:00 AM), with concise 2-3 sentence items that emphasize trends across the journal window and an extra **pending-tasks.org** summary when recent queue timestamps appear in that file. Pending/stale/completed tasks are rebuilt from the full journal lookback window (plus recent org-roam project notes) on every scan, with source file/date provenance in briefing context; prose lines like “finished X” can mark tasks complete when `prose_completion_detection` is enabled (default). When `journaler.briefing_append_to_journal` is enabled (default), the report is also upserted under `* Morning Briefing` in today's org journal (`journal.org_journal_dir`, default `~/org-roam/journal/YYYY-MM-DD.org`).
-- **Runs a proactive topic scout** on significant scan ticks (journal / pending-tasks / output changes): one light MLX call writes `topic_hints/YYYY-MM-DD.md`, injects **Topic hints (auto)** into the live system prompt for HTTP chat, and when `journaler.briefing_append_to_journal` is enabled (default) appends each hint body under `* Topic Hints` in today's org journal (prior entries for the day are kept)
+- **Runs a proactive topic scout** only when `journaler.proactive_topic_scout_enabled` is true (default **false**). Topic Finder is the interactive classification path; scout is a one-way MLX dump of conversation starters under `* Topic Hints` after significant scans
+- **Runs Topic Finder** when `journaler.topic_finder_enabled` is true (default false): a slow interview under `* Topic Finder` that asks which new journal content belongs to which theme (`work` / `project` / `life` / `personal` / `meta`). Confirmed topics live in `.journaler/topics.yaml` and `* Topic Map`; they are the only themes injected into live chat and morning briefing context. Heading-frequency heuristics stay as silent seeds — they are not treated as facts
 - **Delegates** scheduled coordination scans through the same `AgentDelegator` as `/agent` (local MLX by default, with corpus/memory when configured)
 - **Responds** to ad-hoc questions via an HTTP chat endpoint on `localhost:18790`
 - **Writes** to daily journals and org-roam nodes via slash commands where intended; **overnight queue** tasks go only to **`pending-tasks.org`** (see **`/tasks`** / **`/queue`**)
@@ -377,9 +379,17 @@ journaler:
   # coordination_scan_enabled: false
   # coordination_scan_interval_min: 0    # 0 = disabled; e.g. 240 = every 4h
 
-  # Proactive topic scout — one-shot MLX hint when a scan tick detects journal changes
-  # proactive_topic_scout_enabled: true
+  # Proactive topic scout — off by default; Topic Finder is the interactive path
+  # proactive_topic_scout_enabled: false
   # proactive_topic_scout_max_tokens: 512
+
+  # Topic Finder — slow inline classification of journal themes (opt in)
+  # topic_finder_enabled: false
+  # topic_finder_interval_min: 30
+  # topic_finder_conversation_section: "Topic Finder"
+  # topic_finder_map_section: "Topic Map"
+  # topic_finder_max_questions: 2
+  # topic_finder_max_tokens: 1024
 
   # Background agent work loop (disabled by default)
   # background_work_enabled: false
@@ -598,7 +608,7 @@ If `org_link_on_relation: true` (default), a cross-reference link is automatical
 
 **Morning briefing — Continuing Threads**
 
-The morning briefing gains a `### Continuing Threads` section: recurring topics from the org scan are cross-referenced against the memory database, surfacing past conversations that overlap with today's themes.
+The morning briefing gains a `### Continuing Threads` section: **confirmed** Topic Finder themes from `.journaler/topics.yaml` are cross-referenced against the memory database, surfacing past conversations that overlap with today's classified topics (not unlabeled heading-frequency heuristics).
 
 > **Prerequisite:** The reactive path and briefing threads require `MemoryService` (Ollama running locally) and `capture_daily_to_memory: true` (now the default). The proactive file-based path works without embeddings.
 
@@ -721,7 +731,7 @@ While in `engineering-hub journaler chat`, any input starting with `/` is handle
 
 | Command | Description |
 | --- | --- |
-| `/load <path>` | Load a file or directory into the current conversation context |
+| `/load <path>` | Load a file or directory into the current conversation context (quote paths with spaces) |
 | `/load <path> -r` | Load a directory recursively |
 | `/load_recent [N] [--days D] [--list]` | Load the most recently created files across the workspace (default 5); `--list` previews without loading |
 | `/load_browse` | Interactive fullscreen file browser for org-roam — arrow keys to navigate, Space to multi-select, Enter to load |
@@ -754,7 +764,10 @@ While in `engineering-hub journaler chat`, any input starting with `/` is handle
 
 | Command | Description |
 | --- | --- |
-| `/agent <type> <desc> [--project <id>] [--backend mlx\|claude]` | Delegate a task to a named agent and get the result inline. Types: `research`, `technical-writer`, `standards-checker`, `technical-reviewer`, `weekly-reviewer`, `latex-writer`, `zettelkasten-curator`, `rental-scout`, `blender`, `horn-iterator` |
+| `/agent <type> <desc> [--project <id>] [--backend mlx\|claude]` | Delegate a task to a named agent and get the result inline. Types: `research`, `technical-writer`, `standards-checker`, `technical-reviewer`, `weekly-reviewer`, `latex-writer`, `code-engineer`, `zettelkasten-curator`, `rental-scout`, `blender`, `horn-iterator`. Interactive chat prompts for a `code_projects` id when `code-engineer` is missing `--project` (`n` = new repo, `s` = scratch). |
+| `/project` / `/project list` | List registered code-engineer repositories |
+| `/project new <name> <path> [--git-init]` | Register an existing directory as a `code_projects` id |
+| `/project scratch [name]` | Create a git scratch dir under `{workspace}/scratch/` for drafting scripts and ideas |
 | `/horn [sweep\|defaults] [--export csv\|org]` | Run the parametric horn sweep or show LVT defaults (local compute, no LLM) |
 | `/history <query>` | Retrieve matching excerpts from prior Journaler chat logs (`conversation.jsonl`) and daily summaries |
 | `/history --agent <type> [--backend mlx\|claude] <query>` | Dispatch retrieved prior-chat excerpts to a named agent for review, synthesis, or extraction |
@@ -762,6 +775,7 @@ While in `engineering-hub journaler chat`, any input starting with `/` is handle
 | `/agent_browse` | Interactive skill picker — arrow keys to browse agents, Enter to select, then type a task description |
 | `/skills` | List all available agent delegation skills with descriptions and examples |
 | `/integrate` | Run a Task-Integrator cycle now: interview inline in today's journal and propose approval-gated `@agent:` tasks; `/integrate status` shows awaiting/proposed/queued counts |
+| `/topics` | Show Topic Finder status (pending interviews + confirmed taxonomy count); `/topics find` runs one classification cycle |
 | `/tasks` | Show session queue proposals, or use `/tasks confirm`, `/tasks commit`, `/tasks reject N`, `/tasks edit N <text>`, `/tasks clear`, `/tasks rollback [N \| --all]` |
 | `/queue <description>` | Shorthand to propose one overnight task (defaults agent to `research` until you edit/confirm); then `/tasks confirm` and `/tasks commit` |
 
@@ -848,9 +862,9 @@ curl -X POST http://localhost:18790/chat \
 
 Tasks added with `/task` use the `- [ ] @agent:` format understood by the Orchestrator, so they will be picked up and dispatched automatically. **`/tasks commit`** writes confirmed proposals to **`pending-tasks.org`** (path: `journaler.pending_tasks_file`, default **`workspace_dir/.journaler/pending-tasks.org`**), which the Orchestrator also scans in org mode. `/agent` runs immediately and returns output in the chat turn.
 
-With **`journaler.default_task_mode: immediate`** (default), ordinary messages that describe agent work may be **classified** and **delegated inline** (no `/agent` prefix) unless you use explicit **queue** language (“run later”, “queue for tonight”, …) or **`/queue`**. With **`default_task_mode: propose`**, that auto-path is off; the model uses **`DISPATCH:`** lines and you confirm before the agent runs (interactive chat prompts **Run it? [y/N]**; HTTP `/chat` still auto-runs a `DISPATCH` after the model responds, as before).
+With **`journaler.default_task_mode: immediate`** (default), ordinary messages that describe agent work may be **classified** and **delegated inline** (no `/agent` prefix) unless you use explicit **queue** language (“run later”, “queue for tonight”, …) or **`/queue`**. With **`default_task_mode: propose`**, that auto-path is off; the model uses **`DISPATCH:`** lines and you confirm before the agent runs (interactive chat prompts **Run it? [y/N]**; HTTP `/chat` still auto-runs a `DISPATCH` after the model responds, as before). If **`code-engineer`** runs without a valid `--project` (a `code_projects` key), interactive **`journaler chat`** prompts you to pick a registered repo, type **`n`** to register a directory, or **`s`** to create a scratch git workspace under `{workspace}/scratch/`, then retries. HTTP `/chat` and the TUI accept **`/project new`** / **`/project scratch`** with arguments instead of blocking on stdin. Chat-created repos are saved to **`code_projects.local.yaml`** beside `config.yaml`.
 
-**`/model`** and **`/model_browse`** in interactive chat reload the MLX weights but **keep the delegator’s adapter in sync**, so `/agent --backend mlx` continues to use the active checkpoint (same behavior as HTTP `/chat` for `/model`). **`/export`**, **`/open`**, **`/edit`**, bare **`/convo`** (picker), and the **`/load_browse`** / **`/agent_browse`** / **`/edit_browse`** / **`/model_browse`** TUIs are in interactive **`journaler chat`** and **`journaler tui`**; the HTTP endpoint handles **`/model`**, **`/agent`**, **`/convo`** (text subcommands only, no picker), **`/tasks`**, **`/queue`**, **`/timesheet`**, and **`/skills`**. **`/convo`** switches named conversations with per-convo JSONL history; loaded files reset on switch unless you **`/convo restore-files`**. **`/history`** searches prior chat excerpts; **`/convo`** switches the active session.
+**`/model`** and **`/model_browse`** in interactive chat reload the MLX weights but **keep the delegator’s adapter in sync**, so `/agent --backend mlx` continues to use the active checkpoint (same behavior as HTTP `/chat` for `/model`). **`/export`**, **`/open`**, **`/edit`**, bare **`/convo`** (picker), and the **`/load_browse`** / **`/agent_browse`** / **`/edit_browse`** / **`/model_browse`** TUIs are in interactive **`journaler chat`** and **`journaler tui`**; the HTTP endpoint handles **`/model`**, **`/agent`**, **`/project`**, **`/convo`** (text subcommands only, no picker), **`/tasks`**, **`/queue`**, **`/timesheet`**, and **`/skills`**. **`/convo`** switches named conversations with per-convo JSONL history; loaded files reset on switch unless you **`/convo restore-files`**. **`/history`** searches prior chat excerpts; **`/convo`** switches the active session.
 
 To persist files for long-term retrieval across sessions, use `engineering-hub load` instead (see [Load Files into Context](#6-load-files-into-context)).
 
@@ -873,9 +887,9 @@ The Journaler can delegate tasks directly to any named agent personality and ret
 
 | Argument | Description |
 | --- | --- |
-| `<type>` | Agent personality: `research`, `technical-writer`, `standards-checker`, `technical-reviewer`, `weekly-reviewer` |
+| `<type>` | Agent personality: `research`, `technical-writer`, `standards-checker`, `technical-reviewer`, `weekly-reviewer`, `code-engineer`, … (`/skills` for the live list) |
 | `<description>` | Free-text task description |
-| `--project <id>` | Optional Django project ID (stored on the task; does **not** load Orchestrator-style Django + PDF corpus into the delegated prompt — use journal `@agent:` + `[[django://project/id]]` for that) |
+| `--project <id>` | Optional Django project ID for most agents (stored on the task; does **not** load Orchestrator-style Django + PDF corpus into the delegated prompt — use journal `@agent:` + `[[django://project/id]]` for that). **Required** for `code-engineer`: a key from `code_projects` (the local repo to edit). Interactive chat prompts to pick one, register a new directory (`n`), or create a scratch workspace (`s`) if it is missing or unknown. |
 | `--backend mlx` | Use the local MLX model (reuses the Journaler's loaded model — no extra RAM) |
 | `--backend claude` | Use the Claude API (requires `journaler.anthropic_api_key` or global `anthropic.api_key` / env) |
 | `--web` | Query the configured local web search provider (SearXNG by default) and inject bounded results into the delegated prompt |
@@ -972,6 +986,17 @@ Output: `.tex` file under `outputs/latex/`. Accepts `--style`, `--template`, `--
 /agent latex-writer --style executive-summary draft exec summary for project 5
 /agent latex-writer --list-styles
 /agent latex-writer --template preamble-minimal scaffold a blank test protocol
+```
+
+---
+
+**`code-engineer`** — Delegate software changes to the Pi coding agent in an isolated git worktree of a registered local repository. **Requires** `--project <name>` matching a `code_projects` key in config. Interactive `journaler chat` prompts you to pick a registered repo, type **`n`** to register an existing directory (optionally `git init`), or **`s`** to create a scratch git workspace under `{workspace}/scratch/` when the project label is missing or unknown. HTTP `/chat` and the TUI use `/project new <name> <path> [--git-init]` and `/project scratch [name]`. New ids are saved to `code_projects.local.yaml` beside `config.yaml` (merged on load). Output: review branch + unified diff artifact under `outputs/code/` — never merged to the default branch.
+
+```text
+/agent code-engineer add retry with backoff to the API client --project engineering-hub
+/agent code-engineer fix the failing test in tests/test_parser.py --project myrepo
+/project scratch latex-office-template
+/project new myrepo ~/dev/myrepo --git-init
 ```
 
 ---
@@ -1254,6 +1279,12 @@ journaler:
     - "Pending Agent Tasks"
     - "Timesheet"
     - "Journaler Cross-References"
+    - "Morning Briefing"
+    - "Discussion Briefing"
+    - "Daily Summary"
+    - "Topic Hints"
+    - "Topic Finder"
+    - "Topic Map"
   task_integrator_max_questions: 3           # interview questions per topic
   task_integrator_weekdays_only: true        # only queue approved tasks Mon-Fri
   task_integrator_max_tokens: 1024           # model budget per interview/resolution call
@@ -1339,6 +1370,48 @@ Tick a box to approve; approved tasks are queued to * Overnight Agent Tasks.
 ```
 
 From here the existing [Orchestrator pipeline](#orchestrator-task-driven-agents) picks up the `@agent:` line and dispatches it like any other overnight task — the unticked proposal stays a proposal until you approve it.
+
+### Topic Finder (interactive taxonomy)
+
+Topic Finder is a slow, journal-native conversation that classifies new notes so later briefings and chat do not mix life events (moving, family) with client projects. It is a sibling of the Task-Integrator: same append-only `* Heading` + `:CONV_ID:` + reply-marker protocol, different job.
+
+Heading-frequency clustering still runs in the scanner, but those strings are **silent seeds** only. They are no longer injected as `Cross-Journal Content Trends`. The model may ask about a candidate; it must not treat it as a confirmed theme.
+
+Confirmed topics persist in `.journaler/topics.yaml` across days. A new daily note that continues an already-classified theme (matching the topic name, alias, or a prior attached heading) is attached to that theme without re-asking its kind. Today's `* Topic Map` is seeded from the YAML even when nothing new is confirmed. An unanswered Topic Finder thread from a prior day blocks a restart interview so the same disambiguation is not asked again.
+
+#### How it works
+
+1. **Intake** -- Each cycle reads today's daily note minus agent-managed sections, plus unlabeled heuristic seeds. At most **one** interview is open at a time (default interval 30 minutes, max 2 questions).
+2. **Interview** -- Questions go under `* Topic Finder`, anchored by `:CONV_ID:`, with `Reply (type your answer below this line):`. The prompt forces kind (`work` / `project` / `life` / `personal` / `meta`) and an explicit "unrelated / coincidental timing" option. Same-day proximity is not relatedness.
+3. **Confirm** -- Your inline reply updates `.journaler/topics.yaml` and upserts `* Topic Map` (tags + drawers). `parent` / `related` are written only when the reply endorses those links.
+4. **Context** -- Live chat and the morning briefing inject **Confirmed Topics** from the YAML file. Continuing Threads memory search uses confirmed names, not raw heading frequency.
+
+#### Running it
+
+- **Daemon:** set `topic_finder_enabled: true`; cycles run every `topic_finder_interval_min` minutes.
+- **On demand:** `/topics` (status) or `/topics find` (one cycle) in `journaler chat`, the TUI, or HTTP `POST /chat`.
+
+#### Configuration
+
+```yaml
+journaler:
+  topic_finder_enabled: true
+  topic_finder_interval_min: 30
+  topic_finder_conversation_section: "Topic Finder"
+  topic_finder_map_section: "Topic Map"
+  topic_finder_max_questions: 2
+  topic_finder_max_tokens: 1024
+```
+
+Proactive topic scout (`proactive_topic_scout_enabled`) defaults to **false** so it does not duplicate Finder questions under `* Topic Hints`.
+
+#### Commands
+
+| Command | Where | Description |
+| --- | --- | --- |
+| `/topics` | `journaler chat`, `journaler tui`, HTTP `POST /chat` | Show pending interviews and confirmed taxonomy count |
+| `/topics find` | same | Run one cycle (resolve a reply if present, else ask about one new heading/seed) |
+| `/topics status` | same | Same as bare `/topics` |
 
 ### LaTeX Writer Agent
 
@@ -1534,7 +1607,9 @@ The Journaler writes to `<workspace_dir>/.journaler/`:
 ├── context_cache.json   # Compressed rolling context snapshot
 ├── conversation.jsonl   # Full chat history log (all turns, including archived/compressed)
 ├── briefings/           # Generated morning briefings (YYYY-MM-DD.md)
-├── topic_hints/         # Auto-generated conversation starters after significant scans
+├── topic_hints/         # Auto-generated conversation starters after significant scans (scout; off by default)
+├── topics.yaml          # Durable Topic Finder taxonomy (user-confirmed themes)
+├── topic_finder/        # Per-day Topic Finder interview state (YYYY-MM-DD.json)
 ├── daily_summaries/     # End-of-day conversation summaries (YYYY-MM-DD.md)
 ├── background_queue/    # Daily JSON task queues extracted from briefings (YYYY-MM-DD.json)
 ├── agent_work_status/   # Daily background agent work status (YYYY-MM-DD.md)
@@ -2121,7 +2196,7 @@ See [config/config.example.yaml](config/config.example.yaml) for all available o
 - `journaler.roam_task_lookback_days` / `journaler.roam_task_max_files` - Include checkboxes from recently modified org-roam project notes in the task registry (defaults: 14 / 30)
 - `journaler.prose_completion_detection` - Treat journal prose (“finished X”, “X complete”) as task resolution when the checkbox is still open (default: true)
 - `journaler.conversation_lookback_days` - Number of past daily conversation summaries included in the proactive context snapshot every tick (default: 7; independent of `journal_lookback_days`)
-- `journaler.proactive_topic_scout_enabled` - Run a one-shot MLX topic scout when a scan tick detects significant journal / queue / output changes (default: true)
+- `journaler.proactive_topic_scout_enabled` - Run a one-shot MLX topic scout when a scan tick detects significant journal / queue / output changes (default: **false**; Topic Finder is the interactive path)
 - `journaler.proactive_topic_scout_max_tokens` - Generation budget for the topic scout (default: 512)
 - `journaler.background_work_enabled` - Enable background agent work loop that extracts tasks from briefings and delegates them (default: false)
 - `journaler.background_work_interval_min` - Interval in minutes between background work loop ticks (default: 60)
@@ -2137,6 +2212,12 @@ See [config/config.example.yaml](config/config.example.yaml) for all available o
 - `journaler.task_integrator_max_questions` - Maximum interview questions per topic (default: 3)
 - `journaler.task_integrator_weekdays_only` - Only queue approved tasks Mon-Fri (default: true)
 - `journaler.task_integrator_max_tokens` - Max tokens for Task-Integrator interview/resolution model calls (default: 1024)
+- `journaler.topic_finder_enabled` - Enable the slow Topic Finder classification loop over the daily journal (default: false)
+- `journaler.topic_finder_interval_min` - Minutes between Topic Finder cycles in the daemon (default: 30)
+- `journaler.topic_finder_conversation_section` - Daily-journal heading for classification questions (default: "Topic Finder")
+- `journaler.topic_finder_map_section` - Daily-journal heading for the upserted confirmed-topic map (default: "Topic Map")
+- `journaler.topic_finder_max_questions` - Maximum interview questions per cycle (default: 2)
+- `journaler.topic_finder_max_tokens` - Max tokens for Topic Finder interview/resolution model calls (default: 1024)
 - `journaler.org_link_on_relation` - When true, write a cross-reference link into today's journal whenever a related past conversation is detected via semantic search (default: true). Links target the related day's org journal, with fallback to `.journaler/daily_summaries/YYYY-MM-DD.md`. Excerpt length is controlled by `context_management.org_link_excerpt_chars` (default: 400).
 - `journaler.model_profile` - Name of the active entry in `journaler.models` (when the map is non-empty)
 - `journaler.models` - Optional map of named MLX profiles (`model_path`, `model_context_window`, sampling, `mlx_backend`, `enable_thinking`, `max_thinking_tokens`)

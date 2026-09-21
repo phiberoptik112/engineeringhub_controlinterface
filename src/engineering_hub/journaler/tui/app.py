@@ -10,6 +10,7 @@ from textual.binding import Binding
 from textual.containers import Horizontal, Vertical
 from textual.widgets import ContentSwitcher, Footer, Header
 
+from engineering_hub.journaler.load_slash import parse_load_slash
 from engineering_hub.journaler.tui.widgets.activity_log import ActivityLog
 from engineering_hub.journaler.tui.widgets.browser_panel import BrowserPanel
 from engineering_hub.journaler.tui.widgets.chat_view import ChatView
@@ -254,7 +255,12 @@ class JournalerApp(App):
         activity_log = self.query_one(ActivityLog)
 
         is_load = cmd == "/load"
-        load_path = parts[1] if is_load and len(parts) >= 2 else ""
+        load_path = ""
+        if is_load:
+            try:
+                load_path = str(parse_load_slash(command_str).path)
+            except ValueError:
+                load_path = parts[1] if len(parts) >= 2 else ""
 
         try:
             result = executor.execute(command_str)

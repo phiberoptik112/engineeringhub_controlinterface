@@ -49,6 +49,10 @@ DEFAULT_EXCLUDED_SECTIONS = (
     "Journaler Cross-References",
     "Morning Briefing",
     "Discussion Briefing",
+    "Daily Summary",
+    "Topic Hints",
+    "Topic Finder",
+    "Topic Map",
 )
 
 _REPLY_MARKER = "Reply (type your answer below this line):"
@@ -324,6 +328,7 @@ class TaskIntegrator:
         # The agent-managed sections must always be excluded from intake.
         excluded.add(conversation_section)
         excluded.add(output_section)
+        excluded.update(DEFAULT_EXCLUDED_SECTIONS)
         self._excluded_sections = excluded
         self._max_questions = max_questions
         self._weekdays_only = weekdays_only

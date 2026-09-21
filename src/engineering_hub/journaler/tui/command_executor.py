@@ -5,6 +5,10 @@ from __future__ import annotations
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from engineering_hub.config.loader import find_config_file
+from engineering_hub.journaler.load_slash import parse_load_slash
+from engineering_hub.journaler.project_slash import handle_project_slash_command
+
 if TYPE_CHECKING:
     from engineering_hub.journaler.engine import ConversationEngine
 
@@ -45,6 +49,7 @@ class CommandExecutor:
         self.load_tracker = load_tracker
         self.model_ctx = model_ctx
         self._task_integrator: object | None = None
+        self._topic_finder: object | None = None
 
     def _get_journal_dir(self) -> Path | None:
         if self.config and hasattr(self.config, "journal_dir"):
@@ -79,7 +84,7 @@ class CommandExecutor:
         if cmd == "/clear":
             return self._cmd_clear(parts)
         if cmd == "/load":
-            return self._cmd_load(parts)
+            return self._cmd_load(raw)
         if cmd == "/load_recent":
             return self._cmd_load_recent(parts)
         if cmd == "/find":
@@ -92,6 +97,8 @@ class CommandExecutor:
             return self._cmd_horn(raw)
         if cmd == "/integrate":
             return self._cmd_integrate(parts)
+        if cmd == "/topics":
+            return self._cmd_topics(parts)
         if cmd == "/task":
             return self._cmd_task(parts, raw)
         if cmd == "/done":
@@ -106,6 +113,8 @@ class CommandExecutor:
             return self._cmd_timesheet(raw)
         if cmd == "/agent":
             return self._cmd_agent(raw)
+        if cmd == "/project":
+            return self._cmd_project(raw)
         if cmd == "/history":
             return self._cmd_history(raw)
         if cmd == "/pipeline":
@@ -198,22 +207,19 @@ class CommandExecutor:
             strategy = ClearStrategy.SOFT
         return self.engine.clear(strategy)
 
-    def _cmd_load(self, parts: list[str]) -> str:
-        if len(parts) < 2:
-            return "Usage: /load <path> [-r]"
+    def _cmd_load(self, raw: str) -> str:
+        try:
+            parsed = parse_load_slash(raw)
+        except ValueError as exc:
+            return str(exc)
 
-        recursive = "-r" in parts or "--recursive" in parts
-        path_str = next((p for p in parts[1:] if not p.startswith("-")), None)
-        if not path_str:
-            return "Usage: /load <path> [-r]"
-
-        path = Path(path_str).expanduser()
+        path = parsed.path
         if path.is_dir():
-            ok, msg = self.engine.load_directory(
-                path, extensions=SUPPORTED_EXTENSIONS, recursive=recursive
+            _ok, msg = self.engine.load_directory(
+                path, extensions=SUPPORTED_EXTENSIONS, recursive=parsed.recursive
             )
         else:
-            ok, msg = self.engine.load_file(path, extensions=SUPPORTED_EXTENSIONS)
+            _ok, msg = self.engine.load_file(path, extensions=SUPPORTED_EXTENSIONS)
         return msg
 
     def _cmd_load_recent(self, parts: list[str]) -> str:
@@ -336,6 +342,35 @@ class CommandExecutor:
             result = integrator.run_cycle()  # type: ignore[attr-defined]
         except Exception as e:
             return f"Task-Integrator error: {e}"
+        return result.summary()
+
+    def _get_topic_finder(self) -> object | None:
+        if self._topic_finder is not None:
+            return self._topic_finder
+        if self.config is None:
+            return None
+        from engineering_hub.journaler.topic_finder import build_topic_finder
+
+        self._topic_finder = build_topic_finder(self.config, self.engine)
+        return self._topic_finder
+
+    def _cmd_topics(self, parts: list[str]) -> str:
+        finder = self._get_topic_finder()
+        if finder is None:
+            return "/topics requires workspace config (journal_dir, state_dir)."
+        sub = parts[1].lower() if len(parts) > 1 else "status"
+        if sub in ("", "status"):
+            return finder.status_summary()  # type: ignore[attr-defined]
+        if sub != "find":
+            return "Usage: /topics [find|status]"
+        from engineering_hub.journaler.topic_finder import heuristic_seeds_from_context
+
+        try:
+            result = finder.run_cycle(  # type: ignore[attr-defined]
+                heuristic_seeds=heuristic_seeds_from_context(self.journal_ctx)
+            )
+        except Exception as e:
+            return f"Topic Finder error: {e}"
         return result.summary()
 
     def _cmd_task(self, parts: list[str], raw: str) -> str:
@@ -476,12 +511,29 @@ class CommandExecutor:
         if self.journal_ctx is None:
             return "/agent requires journal context."
         try:
-            from engineering_hub.journaler.chat_server import _handle_agent_command
-            return _handle_agent_command(
+            from engineering_hub.journaler.chat_server import run_agent_command
+            return run_agent_command(
                 raw, self.delegator, self.journal_ctx, engine=self.engine
             )
         except Exception as e:
             return f"Agent error: {e}"
+
+    def _cmd_project(self, raw: str) -> str:
+        if self.settings is None:
+            return "/project requires workspace settings."
+        try:
+            workspace = Path(self.settings.workspace_dir)  # type: ignore[attr-defined]
+            if self.journal_ctx is not None and hasattr(self.journal_ctx, "workspace_dir"):
+                workspace = Path(self.journal_ctx.workspace_dir)
+            return handle_project_slash_command(
+                raw,
+                settings=self.settings,
+                delegator=self.delegator,
+                config_path=find_config_file(),
+                workspace_dir=workspace,
+            )
+        except Exception as e:
+            return f"Project error: {e}"
 
     def _cmd_history(self, raw: str) -> str:
         if self.journal_ctx is None:
@@ -613,7 +665,8 @@ class CommandExecutor:
             "  /find <title>             Search org-roam files by title",
             "",
             "Agent Delegation:",
-            "  /agent <type> <desc>      Delegate to an agent persona",
+            "  /agent <type> <desc>      Delegate to an agent persona (code-engineer asks for --project)",
+            "  /project [list|new|scratch]  List or add code-engineer repos / scratch dirs",
             "  /pipeline draft-section   Run multi-stage report pipeline",
             "  /tasks [confirm|commit|rollback] Overnight task queue",
             "  /queue <description>      Propose a task for overnight queue",
@@ -622,6 +675,7 @@ class CommandExecutor:
             "  /blender status           Check Blender MCP addon connectivity",
             "  /horn [sweep|defaults]    Run parametric horn sweep / show LVT defaults",
             "  /integrate [status]       Interview inline in today's journal, propose agent tasks",
+            "  /topics [find|status]     Classify journal themes via Topic Finder",
             "",
             "Org-Roam Writing:",
             "  /open [today|clear|path]  Set session edit target",

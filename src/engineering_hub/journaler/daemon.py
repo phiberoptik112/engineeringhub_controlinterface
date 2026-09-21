@@ -54,6 +54,10 @@ from engineering_hub.journaler.task_integrator import (
     TaskIntegrator,
     build_task_integrator,
 )
+from engineering_hub.journaler.topic_finder import (
+    TopicFinder,
+    build_topic_finder,
+)
 from engineering_hub.search import SearchProvider
 
 if TYPE_CHECKING:
@@ -214,8 +218,9 @@ class JournalerConfig:
     org_link_on_relation: bool = True
 
     # Proactive topic scout: one-shot MLX hint when a scan tick detects significant
-    # journal / pending-tasks / output changes.
-    proactive_topic_scout_enabled: bool = True
+    # journal / pending-tasks / output changes.  Off by default — Topic Finder is
+    # the interactive classification path; scout duplicates those questions.
+    proactive_topic_scout_enabled: bool = False
     proactive_topic_scout_max_tokens: int = 512
 
     # Background agent work loop: extracts tasks from briefings, delegates via
@@ -236,6 +241,15 @@ class JournalerConfig:
     task_integrator_max_questions: int = 3
     task_integrator_weekdays_only: bool = True
     task_integrator_max_tokens: int = 1024
+
+    # Topic Finder: slow inline classification loop over the daily journal.
+    topic_finder_enabled: bool = False
+    topic_finder_interval_min: int = 30
+    topic_finder_conversation_section: str = "Topic Finder"
+    topic_finder_map_section: str = "Topic Map"
+    topic_finder_excluded_sections: list[str] | None = None
+    topic_finder_max_questions: int = 2
+    topic_finder_max_tokens: int = 1024
 
     # Task registry rebuild settings
     roam_task_lookback_days: int = 14
@@ -481,6 +495,15 @@ def run_daemon(config: JournalerConfig, settings: Settings | None = None) -> Non
             config.task_integrator_conversation_section,
         )
 
+    topic_finder: TopicFinder | None = None
+    if config.topic_finder_enabled:
+        topic_finder = build_topic_finder(config, engine)
+        logger.info(
+            "Topic Finder enabled (interval: %dmin, conversation section: '* %s')",
+            config.topic_finder_interval_min,
+            config.topic_finder_conversation_section,
+        )
+
     # Init optional components
     slack: SlackPoster | None = None
     if config.slack_enabled and config.slack_webhook_url:
@@ -512,6 +535,7 @@ def run_daemon(config: JournalerConfig, settings: Settings | None = None) -> Non
             model_context=runtime_model,
             pending_tasks_file=pending_pf,
             task_integrator=task_integrator,
+            topic_finder=topic_finder,
         )
 
     # Schedule recurring tasks
@@ -599,6 +623,17 @@ def run_daemon(config: JournalerConfig, settings: Settings | None = None) -> Non
         logger.info(
             "Task-Integrator loop scheduled every %d min",
             config.task_integrator_interval_min,
+        )
+
+    if config.topic_finder_enabled and topic_finder is not None:
+        schedule.every(config.topic_finder_interval_min).minutes.do(
+            _topic_finder_tick,
+            finder=topic_finder,
+            context=context,
+        )
+        logger.info(
+            "Topic Finder loop scheduled every %d min",
+            config.topic_finder_interval_min,
         )
 
     # Schedule end-of-day context clear
@@ -1082,6 +1117,21 @@ def _task_integrator_tick(integrator: TaskIntegrator) -> None:
         logger.warning("Task-Integrator cycle failed (non-fatal): %s", exc)
         return
     if result.questions_asked or result.proposals_written or result.tasks_queued:
+        logger.info(result.summary())
+    else:
+        logger.debug(result.summary())
+
+
+def _topic_finder_tick(finder: TopicFinder, context: JournalContext) -> None:
+    """Run one Topic Finder cycle (resolve replies / ask one classification)."""
+    try:
+        result = finder.run_cycle(
+            heuristic_seeds=list(context._snapshot.recurring_topics)
+        )
+    except Exception as exc:
+        logger.warning("Topic Finder cycle failed (non-fatal): %s", exc)
+        return
+    if result.questions_asked or result.confirmations_written:
         logger.info(result.summary())
     else:
         logger.debug(result.summary())
