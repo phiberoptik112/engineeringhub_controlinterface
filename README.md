@@ -185,7 +185,7 @@ In **`journaler chat`**, **`/export`** uses the same export pipeline as the CLI;
 /load_recent                    Load the most recently created files across the workspace (default 5)
 /load_recent 10 --days 7        Load up to 10 files created in the last 7 days
 /load_recent --list             Preview recent files without loading them
-/load_browse                    Interactive file browser (hidden files, size/date columns, / home search)
+/load_browse                    Choose org-roam or system, then pick files (same picker)
 /files                          List currently loaded files (with sizes)
 /files clear                    Remove all loaded files from context
 /focus path/to/draft.md         Focus chat on one technical document only
@@ -211,7 +211,7 @@ In **`journaler chat`**, **`/export`** uses the same export pipeline as the CLI;
 /help                           Show all slash commands
 ```
 
-Inside `/load_browse`, press `/` to search supported files under your home directory, including supported dotfiles and files inside hidden dot folders. Results use the same multi-select controls as the normal org-roam browser.
+`/load_browse` first asks whether to browse org-roam or the system. System browse is the same directory picker, starting at your home folder, and `..` walks up to `/`. Hidden folders and supported dotfiles are listed, with size and date columns. Inside the org-roam browser, `/` still searches supported files under your home directory.
 
 `/load_recent [N] [--days D] [--list]` scans the whole workspace — the org-roam tree, agent `outputs/`, the `.journaler` state directory, `inputs/`, conversation exports, and zettelkasten proposals — ranks files by creation time (`st_birthtime`, falling back to mtime), and auto-loads the top `N` (default `journaler.load_recent_max_files`, 5) using the same per-file budget as `/load`. Pass `--list` to preview the ranked files without loading. Defaults are configurable via `journaler.load_recent_max_files`, `journaler.load_recent_days`, and `journaler.load_recent_roots`.
 
@@ -734,7 +734,7 @@ While in `engineering-hub journaler chat`, any input starting with `/` is handle
 | `/load <path>` | Load a file or directory into the current conversation context (quote paths with spaces) |
 | `/load <path> -r` | Load a directory recursively |
 | `/load_recent [N] [--days D] [--list]` | Load the most recently created files across the workspace (default 5); `--list` previews without loading |
-| `/load_browse` | Interactive fullscreen file browser for org-roam — arrow keys to navigate, Space to multi-select, Enter to load |
+| `/load_browse` | Choose org-roam or system, then the same fullscreen picker — arrows to navigate, Space to multi-select, Enter to load. System browse starts at home and can walk up to `/` |
 | `/files` | List all files currently loaded, with character counts |
 | `/files clear` | Remove all loaded files from context |
 

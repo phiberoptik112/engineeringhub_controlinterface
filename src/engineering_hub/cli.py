@@ -42,7 +42,7 @@ from engineering_hub.journaler.engine import (
     ConversationEngine,
     _is_model_cached,
 )
-from engineering_hub.journaler.file_browser import browse_org_roam
+from engineering_hub.journaler.file_browser import browse_load_files, browse_org_roam
 from engineering_hub.journaler.load_slash import parse_load_slash
 from engineering_hub.journaler.output_limit import (
     Action,
@@ -1304,7 +1304,7 @@ def _handle_chat_slash_command(
       /model_browse              Interactive picker for mlx-community models.
       /load <path> [-r]          Load a file or directory into context.
       /load_recent [N] [--days D] [--list]  Load most recently created files across the workspace.
-      /load_browse               Interactive file browser for org-roam files.
+      /load_browse               Choose org-roam or system, then pick files to load.
       /focus <path>|status|off   Focus chat on one technical document.
       /agent_browse              Interactive skill picker for agent delegation.
       /edit_browse               Interactive file browser to set /edit target.
@@ -1884,7 +1884,7 @@ def _handle_chat_slash_command(
             "  [cyan]/load <path> [-r][/cyan]          Load a file or directory into context\n"
             "                                 (-r / --recursive scans subdirectories)\n"
             "  [cyan]/load_recent [N] [--days D] [--list][/cyan]  Load most recently created workspace files\n"
-            "  [cyan]/load_browse[/cyan]               Browse and select org-roam files to load\n"
+            "  [cyan]/load_browse[/cyan]               Choose org-roam or system, then pick files to load\n"
             "  [cyan]/focus <path>[/cyan]               Focus chat on one technical document\n"
             "  [cyan]/focus status|off[/cyan]           Show or leave focus writing mode\n"
             "  [cyan]/focus output <path>[/cyan]        Set intended edited-output path\n"
@@ -2290,7 +2290,7 @@ def _handle_chat_slash_command(
             return
 
         chat_console.print("[dim]Opening file browser… (Esc or q to cancel)[/dim]")
-        selected = browse_org_roam(org_roam_dir, SUPPORTED_EXTENSIONS)
+        selected = browse_load_files(org_roam_dir, SUPPORTED_EXTENSIONS)
 
         if not selected:
             chat_console.print("[dim]No files selected.[/dim]")

@@ -53,7 +53,7 @@ COMMAND_CATALOG: list[CommandEntry] = [
     # File Ops
     CommandEntry("/load", "<path> [-r]", "Load a file or directory into context", "File Ops"),
     CommandEntry("/load_recent", "[N] [--days D] [--list]", "Load most recently created files across the workspace", "File Ops"),
-    CommandEntry("/load_browse", "", "Browse/load files with metadata and home search", "File Ops"),
+    CommandEntry("/load_browse", "", "Choose org-roam or system, then pick files to load", "File Ops"),
     CommandEntry("/edit_browse", "", "Interactive browser to set /edit target", "File Ops"),
     CommandEntry("/find", "<title fragment>", "Search org-roam files by title", "File Ops"),
     # Agent Delegation
