@@ -4026,6 +4026,67 @@ def _propose_zettelkasten_notes(
     )
 
 
+def cmd_vault(args: argparse.Namespace) -> int:
+    """Vault health report and on-demand LLM note review (read-only on notes)."""
+    from engineering_hub.vault.commands import run_health, run_note_review
+
+    settings = _apply_cli_overrides(load_settings(args.config), args)
+    sub = getattr(args, "vault_command", None)
+    roam_dir = (
+        Path(args.roam_dir).expanduser()
+        if getattr(args, "roam_dir", None)
+        else settings.org_journal_dir.parent
+    )
+
+    def _out(text: str) -> None:
+        console.print(escape(text), highlight=False)
+
+    if sub == "health":
+        snapshot_dir = settings.journaler_state_dir / "vault_health" if args.save else None
+        return run_health(
+            roam_dir,
+            json_path=Path(args.json) if args.json else None,
+            snapshot_dir=snapshot_dir,
+            top=args.top,
+            out=_out,
+        )
+
+    if sub == "review":
+        backend_factory = None
+        if not args.dry_run:
+            if err := _validate_llm_settings(settings):
+                return err
+            from engineering_hub.agents.backends import create_backend
+
+            def backend_factory():
+                return create_backend(settings)
+
+        out_dir = (
+            Path(args.out_dir).expanduser()
+            if args.out_dir
+            else settings.output_dir / "note-reviews"
+        )
+        return run_note_review(
+            roam_dir,
+            args.note,
+            out_dir=out_dir,
+            backend_factory=backend_factory,
+            prompts_dir=settings.prompts_dir,
+            heading=args.heading,
+            part=args.part,
+            all_parts=args.all_parts,
+            max_context_tokens=args.max_context_tokens,
+            response_tokens=args.response_tokens,
+            dry_run=args.dry_run,
+            prompt_out=Path(args.prompt_out) if args.prompt_out else None,
+            model_label=settings.llm_provider,
+            out=_out,
+        )
+
+    console.print("[yellow]Usage:[/yellow] engineering-hub vault {health|review}")
+    return 1
+
+
 def cmd_zettel(args: argparse.Namespace) -> int:
     """Mine daily journals for Zettelkasten note proposals."""
     setup_logging(args.verbose)
@@ -4577,6 +4638,67 @@ def main() -> int:
 
     zettel_sub.add_parser("status", help="Show Zettelkasten proposal state")
 
+    # vault command
+    vault_parser = subparsers.add_parser(
+        "vault",
+        help="Org-roam vault health and on-demand LLM note review (never edits notes)",
+    )
+    vault_sub = vault_parser.add_subparsers(dest="vault_command")
+
+    vault_health = vault_sub.add_parser(
+        "health", help="Report link graph health: orphans, hubs, dead links, unlinked mentions"
+    )
+    vault_health.add_argument(
+        "--roam-dir", default=None, help="Org-roam root (default: parent of org_journal_dir)"
+    )
+    vault_health.add_argument("--json", default=None, help="Also write the metrics as JSON here")
+    vault_health.add_argument(
+        "--save",
+        action="store_true",
+        help="Save a dated snapshot under the journaler state dir (vault_health/)",
+    )
+    vault_health.add_argument("--top", type=int, default=10, help="Rows per list (default 10)")
+
+    vault_review = vault_sub.add_parser(
+        "review",
+        help="Ask the LLM to review one note and write suggestions to a review file",
+    )
+    vault_review.add_argument("note", help="Note path, ID, title or alias")
+    vault_review.add_argument("--heading", default=None, help="Review only this heading's section")
+    vault_review.add_argument(
+        "--part", type=int, default=1, help="Which part of a note too large for one pass"
+    )
+    vault_review.add_argument(
+        "--all-parts", action="store_true", help="Review every part, one model call each"
+    )
+    vault_review.add_argument(
+        "--max-context-tokens",
+        type=int,
+        default=12_000,
+        help="Input budget per model call (default 12000)",
+    )
+    vault_review.add_argument(
+        "--response-tokens", type=int, default=2_000, help="Max tokens for the model's answer"
+    )
+    vault_review.add_argument(
+        "--dry-run", action="store_true", help="Build the context and report its size; no model call"
+    )
+    vault_review.add_argument(
+        "--prompt-out", default=None, help="With --dry-run, write the full prompt to this file"
+    )
+    vault_review.add_argument(
+        "--out-dir", default=None, help="Where review files go (default: outputs/note-reviews)"
+    )
+    vault_review.add_argument(
+        "--roam-dir", default=None, help="Org-roam root (default: parent of org_journal_dir)"
+    )
+    vault_review.add_argument(
+        "--llm-provider",
+        dest="llm_provider_override",
+        choices=["anthropic", "mlx", "ollama"],
+        help="Override llm_provider from config",
+    )
+
     # memory command
     memory_parser = subparsers.add_parser("memory", help="Inspect the local memory database")
     memory_sub = memory_parser.add_subparsers(dest="memory_command")
@@ -4664,6 +4786,7 @@ def main() -> int:
         "docker": cmd_docker,
         "load": cmd_load,
         "zettel": cmd_zettel,
+        "vault": cmd_vault,
         "horn": cmd_horn,
         "memory": cmd_memory,
         "weekly-review": cmd_weekly_review,
