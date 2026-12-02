@@ -233,6 +233,26 @@ engineering-hub load path/to/report.pdf --project 42 --tag review
 
 Files loaded this way are captured via `MemoryService` and are searchable by all agents through normal semantic retrieval.
 
+### 7. Vault Health and Note Review
+
+Two read-only commands look at the org-roam tree (the parent of `journal.org_journal_dir`, or `--roam-dir`). Neither edits a note.
+
+```bash
+# Link-graph health: orphans, hubs, dead id: links, unresolved roam: links,
+# unlinked mentions of note titles/aliases, journal link rate by month, large notes
+engineering-hub vault health
+engineering-hub vault health --json health.json --save   # --save keeps a dated snapshot in .journaler/vault_health/
+
+# Ask the configured LLM to review one note (path, ID, title or alias)
+engineering-hub vault review consultant_manager
+engineering-hub vault review "LVT_alert_system_consulting" --heading "Open questions"
+engineering-hub vault review big_note --part 3            # notes over the budget are split at headings
+engineering-hub vault review big_note --all-parts         # one model call per part
+engineering-hub vault review consultant_manager --dry-run --prompt-out /tmp/prompt.txt
+```
+
+`vault review` sends the note (or one heading or part of it), its linked notes' opening lines, the unlinked mentions the index found, and a catalogue of linkable notes, sized to `--max-context-tokens` (default 12000, enough for a local model). The model answers in JSON with suggestions of six kinds: `add_link`, `add_tag`, `add_alias`, `split`, `stale` and `fix`. Links to IDs that don't exist, links that are already there and duplicate tags or aliases are dropped before anything is written. The result goes to `outputs/note-reviews/<timestamp>-<note>.org` with a JSON sidecar. The review file has no `:ID:`, so org-roam does not index it, and each link suggestion carries a paste-ready `[[id:...][Title]]`. Edit the system prompt in `prompts/note-reviewer.txt`.
+
 ## Project Structure
 
 ```text
