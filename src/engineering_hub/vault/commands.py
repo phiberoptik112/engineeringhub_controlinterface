@@ -7,6 +7,7 @@ installed.  ``cli.py`` resolves settings and passes plain values in.
 from __future__ import annotations
 
 from collections.abc import Callable
+from datetime import date
 from pathlib import Path
 
 from engineering_hub.vault.health import compute_health, render_health_markdown, save_snapshot
@@ -143,4 +144,319 @@ def run_note_review(
         out(f"  Review: {org_path}")
     if dry_run:
         out("Dry run: no model called, nothing written to your notes.")
+    return 0
+
+
+# --------------------------------------------------------------------------- post-mortems
+
+
+def run_postmortem_new(
+    roam_dir: Path,
+    title: str,
+    *,
+    kind: str,
+    event_date: str | None,
+    org: str = "",
+    keywords: list[str] | None = None,
+    link_queries: list[str] | None = None,
+    out_dir: Path | None = None,
+    quick: bool = False,
+    print_only: bool = False,
+    out: Printer = print,
+) -> int:
+    """Create a post-mortem note from the template.  Never overwrites a file."""
+    from engineering_hub.vault.postmortem import (
+        parse_date,
+        postmortem_filename,
+        render_postmortem_note,
+    )
+
+    roam_dir = Path(roam_dir).expanduser()
+    when = parse_date(event_date) if event_date else date.today()
+    if when is None:
+        out(f"Error: could not read a YYYY-MM-DD date from {event_date!r}")
+        return 1
+    links: list[tuple[str, str]] = []
+    if link_queries:
+        if not roam_dir.is_dir():
+            out(f"Error: roam directory not found: {roam_dir}")
+            return 1
+        index = VaultIndex.build(roam_dir)
+        for q in link_queries:
+            note = index.find(q)
+            if note is None or not note.node_id:
+                out(f"Error: no note with an ID matches {q!r}")
+                return 1
+            links.append((note.node_id, note.display_title))
+    try:
+        text = render_postmortem_note(
+            title,
+            kind=kind,
+            event_date=when,
+            org=org,
+            keywords=keywords,
+            links=links,
+            quick=quick,
+        )
+    except ValueError as exc:
+        out(f"Error: {exc}")
+        return 1
+    if print_only:
+        out(text)
+        return 0
+    dest_dir = Path(out_dir).expanduser() if out_dir else roam_dir / "postmortems"
+    dest = dest_dir / postmortem_filename(title, when)
+    if dest.exists():
+        out(f"Error: {dest} already exists; nothing written")
+        return 1
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    with dest.open("x", encoding="utf-8") as fh:  # "x": fail rather than overwrite
+        fh.write(text)
+    out(f"Post-mortem note created: {dest}")
+    return 0
+
+
+def run_postmortem_list(
+    roam_dir: Path,
+    *,
+    pending_only: bool = False,
+    outcome_after_days: int = 14,
+    today: date | None = None,
+    out: Printer = print,
+) -> int:
+    """List post-mortems, or only the ones that are due for writing up.
+
+    With ``pending_only`` the exit code is 0 when nothing is due and 3 when
+    something is, so a cron or launchd job can decide whether to nudge.
+    """
+    from engineering_hub.vault.postmortem import collect_postmortems, pending_postmortems
+
+    roam_dir = Path(roam_dir).expanduser()
+    if not roam_dir.is_dir():
+        out(f"Error: roam directory not found: {roam_dir}")
+        return 1
+    index = VaultIndex.build(roam_dir)
+    pms = collect_postmortems(index, limit=0)
+    today = today or date.today()
+    if pending_only:
+        due = pending_postmortems(pms, today, outcome_after_days=outcome_after_days)
+        if not due:
+            out("No post-mortems due.")
+            return 0
+        out(f"{len(due)} post-mortem(s) due:")
+        for pm, reason in due:
+            out(f"- {pm.title} ({pm.path}): {reason}")
+        return 3
+    if not pms:
+        out("No post-mortem notes found (tag :postmortem: or a POSTMORTEM_KIND property).")
+        return 0
+    for pm in pms:
+        when = pm.event_date.isoformat() if pm.event_date else "????-??-??"
+        felt = f"felt {pm.felt}/5" if pm.felt is not None else "felt ?"
+        filled = sum(1 for n in pm.sections)
+        out(
+            f"{when}  {pm.kind:<12} {pm.title}  ({felt}, outcome {pm.outcome}, "
+            f"{filled} sections, {len(pm.open_actions)} open actions)  {pm.path}"
+        )
+    return 0
+
+
+def run_postmortem_draft(
+    roam_dir: Path,
+    title: str,
+    *,
+    kind: str,
+    event_date: str,
+    start: str | None,
+    end: str | None,
+    terms: list[str],
+    org: str = "",
+    prep_queries: list[str] | None = None,
+    out_dir: Path,
+    backend_factory: Callable[[], CompletionBackend] | None,
+    prompts_dir: Path | None = None,
+    max_context_tokens: int = 12_000,
+    response_tokens: int = 4_000,
+    dry_run: bool = False,
+    prompt_out: Path | None = None,
+    model_label: str = "",
+    out: Printer = print,
+) -> int:
+    """Draft a post-mortem from journal entries around an event, into *out_dir*."""
+    from datetime import timedelta
+
+    from engineering_hub.vault.postmortem import (
+        DEFAULT_DRAFT_PROMPT,
+        DRAFT_PROMPT_FILENAME,
+        build_draft_context,
+        load_prompt,
+        parse_date,
+        parse_draft_response,
+        postmortem_filename,
+        render_draft_message,
+        render_draft_note,
+    )
+
+    roam_dir = Path(roam_dir).expanduser()
+    if not roam_dir.is_dir():
+        out(f"Error: roam directory not found: {roam_dir}")
+        return 1
+    when = parse_date(event_date)
+    if when is None:
+        out(f"Error: could not read a YYYY-MM-DD date from {event_date!r}")
+        return 1
+    d_start = parse_date(start) if start else when - timedelta(days=14)
+    d_end = parse_date(end) if end else when + timedelta(days=14)
+    if d_start is None or d_end is None:
+        out("Error: --from and --to must be YYYY-MM-DD dates")
+        return 1
+    index = VaultIndex.build(roam_dir)
+    prep_notes = []
+    for q in prep_queries or []:
+        note = index.find(q)
+        if note is None:
+            out(f"Error: no note matches {q!r}")
+            return 1
+        prep_notes.append(note)
+    try:
+        ctx = build_draft_context(
+            index,
+            title=title,
+            kind=kind,
+            event_date=when,
+            start=d_start,
+            end=d_end,
+            terms=terms,
+            prep_notes=prep_notes,
+            max_tokens=max_context_tokens,
+        )
+    except ValueError as exc:
+        out(f"Error: {exc}")
+        return 1
+    out(
+        f"Drafting post-mortem for {title!r} from {len(ctx.excerpts)} journal entries "
+        f"({d_start} to {d_end}), ~{ctx.approx_tokens} tokens in"
+    )
+    system_prompt = load_prompt(prompts_dir, DRAFT_PROMPT_FILENAME, DEFAULT_DRAFT_PROMPT)
+    user_message = render_draft_message(ctx)
+    if dry_run:
+        if prompt_out is not None:
+            dest = Path(prompt_out).expanduser()
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_text(f"SYSTEM:\n{system_prompt}\n\nUSER:\n{user_message}\n", encoding="utf-8")
+            out(f"  Prompt written to {dest}")
+        for j in ctx.excerpts:
+            out(f"  {j.day}  {j.hits} matching lines  {j.path}")
+        out("Dry run: no model called, nothing written.")
+        return 0
+    if backend_factory is None:
+        out("Error: no LLM backend configured")
+        return 1
+    try:
+        raw = backend_factory().complete(system_prompt, user_message, response_tokens)
+    except Exception as exc:  # backend errors vary by provider
+        out(f"Error: model call failed: {exc}")
+        return 1
+    result = parse_draft_response(raw, ctx)
+    text = render_draft_note(ctx, result, org=org, model_label=model_label)
+    out_dir = Path(out_dir).expanduser()
+    out_dir.mkdir(parents=True, exist_ok=True)
+    dest = out_dir / postmortem_filename(title, when)
+    n = 2
+    while dest.exists():
+        dest = out_dir / postmortem_filename(f"{title} {n}", when)
+        n += 1
+    dest.write_text(text, encoding="utf-8")
+    status = "" if result.parsed else " (model output not parseable; raw text kept)"
+    out(
+        f"  {len(result.sections)} sections drafted, {len(result.unverified_quotes)} quotes "
+        f"to check{status}"
+    )
+    out(f"  Draft: {dest}")
+    out("  Check it, then move it into your vault (for example postmortems/) to keep it.")
+    return 0
+
+
+def run_postmortem_patterns(
+    roam_dir: Path,
+    *,
+    out_dir: Path,
+    backend_factory: Callable[[], CompletionBackend] | None,
+    prompts_dir: Path | None = None,
+    kind: str | None = None,
+    since: str | None = None,
+    limit: int = 12,
+    max_context_tokens: int = 12_000,
+    response_tokens: int = 4_000,
+    dry_run: bool = False,
+    prompt_out: Path | None = None,
+    model_label: str = "",
+    out: Printer = print,
+) -> int:
+    """Look for patterns across post-mortems; write a report.  Never edits notes."""
+    from engineering_hub.vault.postmortem import (
+        DEFAULT_PATTERNS_PROMPT,
+        PATTERNS_PROMPT_FILENAME,
+        build_patterns_context,
+        collect_postmortems,
+        load_prompt,
+        parse_date,
+        parse_patterns_response,
+        render_patterns_message,
+        write_patterns_report,
+    )
+
+    roam_dir = Path(roam_dir).expanduser()
+    if not roam_dir.is_dir():
+        out(f"Error: roam directory not found: {roam_dir}")
+        return 1
+    since_d = parse_date(since) if since else None
+    if since and since_d is None:
+        out("Error: --since must be a YYYY-MM-DD date")
+        return 1
+    index = VaultIndex.build(roam_dir)
+    pms = collect_postmortems(index, kind=kind, since=since_d, limit=limit)
+    if not pms:
+        out("No post-mortem notes found. Create one with: vault postmortem new \"<title>\"")
+        return 1
+    try:
+        ctx = build_patterns_context(index, pms, max_tokens=max_context_tokens)
+    except ValueError as exc:
+        out(f"Error: {exc}")
+        return 1
+    journals = sum(len(b.journals) for b in ctx.bundles)
+    out(
+        f"Looking across {len(pms)} post-mortem(s) and {journals} journal excerpts, "
+        f"~{ctx.approx_tokens} tokens in" + (" (trimmed to fit)" if ctx.trimmed else "")
+    )
+    if len(pms) < 2:
+        out("  Only one post-mortem: the report can hold observations but no cross-event patterns.")
+    system_prompt = load_prompt(prompts_dir, PATTERNS_PROMPT_FILENAME, DEFAULT_PATTERNS_PROMPT)
+    user_message = render_patterns_message(ctx)
+    if dry_run:
+        if prompt_out is not None:
+            dest = Path(prompt_out).expanduser()
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_text(f"SYSTEM:\n{system_prompt}\n\nUSER:\n{user_message}\n", encoding="utf-8")
+            out(f"  Prompt written to {dest}")
+        out("Dry run: no model called, nothing written.")
+        return 0
+    if backend_factory is None:
+        out("Error: no LLM backend configured")
+        return 1
+    try:
+        raw = backend_factory().complete(system_prompt, user_message, response_tokens)
+    except Exception as exc:  # backend errors vary by provider
+        out(f"Error: model call failed: {exc}")
+        return 1
+    result = parse_patterns_response(raw, ctx, index)
+    org_path, _ = write_patterns_report(
+        ctx, result, out_dir, model_label=model_label, roam_root=index.root
+    )
+    status = "" if result.parsed else " (model output not parseable; raw text kept)"
+    out(
+        f"  {len(result.patterns)} patterns, {len(result.observations)} single-event "
+        f"observations, {len(result.dropped)} dropped{status}"
+    )
+    out(f"  Report: {org_path}")
     return 0
