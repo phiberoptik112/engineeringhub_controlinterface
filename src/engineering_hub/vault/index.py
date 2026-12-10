@@ -39,6 +39,9 @@ DEFAULT_EXCLUDE_DIRS: frozenset[str] = frozenset(
         "venv",
         # Review output from ``engineering-hub vault review``: proposals, not notes.
         "note-reviews",
+        # Output of ``engineering-hub vault postmortem draft|patterns``.
+        "postmortem-drafts",
+        "postmortem-reviews",
     }
 )
 

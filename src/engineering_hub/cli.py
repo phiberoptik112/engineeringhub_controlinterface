@@ -4083,7 +4083,98 @@ def cmd_vault(args: argparse.Namespace) -> int:
             out=_out,
         )
 
-    console.print("[yellow]Usage:[/yellow] engineering-hub vault {health|review}")
+    if sub == "postmortem":
+        return _cmd_vault_postmortem(args, settings, roam_dir, _out)
+
+    console.print("[yellow]Usage:[/yellow] engineering-hub vault {health|review|postmortem}")
+    return 1
+
+
+def _cmd_vault_postmortem(args: argparse.Namespace, settings, roam_dir: Path, _out) -> int:
+    """``vault postmortem new|list|due|draft|patterns`` (never edits existing notes)."""
+    from engineering_hub.vault.commands import (
+        run_postmortem_draft,
+        run_postmortem_list,
+        run_postmortem_new,
+        run_postmortem_patterns,
+    )
+
+    pm_sub = getattr(args, "postmortem_command", None)
+    if pm_sub == "new":
+        return run_postmortem_new(
+            roam_dir,
+            args.title,
+            kind=args.kind,
+            event_date=args.date,
+            org=args.org or "",
+            keywords=args.keyword,
+            link_queries=args.link,
+            out_dir=Path(args.dir).expanduser() if args.dir else None,
+            quick=args.quick,
+            print_only=args.print_only,
+            out=_out,
+        )
+    if pm_sub == "list":
+        return run_postmortem_list(roam_dir, out=_out)
+    if pm_sub == "due":
+        return run_postmortem_list(
+            roam_dir, pending_only=True, outcome_after_days=args.outcome_after_days, out=_out
+        )
+    if pm_sub in ("draft", "patterns"):
+        backend_factory = None
+        if not args.dry_run:
+            if err := _validate_llm_settings(settings):
+                return err
+            from engineering_hub.agents.backends import create_backend
+
+            def backend_factory():
+                return create_backend(settings)
+
+        common = dict(
+            backend_factory=backend_factory,
+            prompts_dir=settings.prompts_dir,
+            max_context_tokens=args.max_context_tokens,
+            response_tokens=args.response_tokens,
+            dry_run=args.dry_run,
+            prompt_out=Path(args.prompt_out) if args.prompt_out else None,
+            model_label=settings.llm_provider,
+            out=_out,
+        )
+        if pm_sub == "draft":
+            out_dir = (
+                Path(args.out_dir).expanduser()
+                if args.out_dir
+                else settings.output_dir / "postmortem-drafts"
+            )
+            return run_postmortem_draft(
+                roam_dir,
+                args.title,
+                kind=args.kind,
+                event_date=args.date,
+                start=args.start,
+                end=args.end,
+                terms=args.about or [],
+                org=args.org or "",
+                prep_queries=args.prep,
+                out_dir=out_dir,
+                **common,
+            )
+        out_dir = (
+            Path(args.out_dir).expanduser()
+            if args.out_dir
+            else settings.output_dir / "postmortem-reviews"
+        )
+        return run_postmortem_patterns(
+            roam_dir,
+            out_dir=out_dir,
+            kind=args.kind,
+            since=args.since,
+            limit=args.limit,
+            **common,
+        )
+    console.print(
+        "[yellow]Usage:[/yellow] engineering-hub vault postmortem {new|list|due|draft|patterns}"
+    )
     return 1
 
 
@@ -4698,6 +4789,106 @@ def main() -> int:
         choices=["anthropic", "mlx", "ollama"],
         help="Override llm_provider from config",
     )
+
+    vault_pm = vault_sub.add_parser(
+        "postmortem",
+        help="Post-mortems of interviews, reports and milestones, and patterns across them",
+    )
+    pm_sub = vault_pm.add_subparsers(dest="postmortem_command")
+    _pm_kinds = ["interview", "presentation", "report", "milestone", "project", "other"]
+
+    def _pm_common(p: argparse.ArgumentParser, *, llm: bool) -> None:
+        p.add_argument(
+            "--roam-dir", default=None, help="Org-roam root (default: parent of org_journal_dir)"
+        )
+        if not llm:
+            return
+        p.add_argument(
+            "--max-context-tokens",
+            type=int,
+            default=12_000,
+            help="Input budget for the model call (default 12000)",
+        )
+        p.add_argument(
+            "--response-tokens",
+            type=int,
+            default=4_000,
+            help="Max tokens for the model's answer (default 4000, room for thinking models)",
+        )
+        p.add_argument(
+            "--dry-run", action="store_true", help="Build the context and report its size; no model call"
+        )
+        p.add_argument(
+            "--prompt-out", default=None, help="With --dry-run, write the full prompt to this file"
+        )
+        p.add_argument("--out-dir", default=None, help="Where output files go")
+        p.add_argument(
+            "--llm-provider",
+            dest="llm_provider_override",
+            choices=["anthropic", "mlx", "ollama"],
+            help="Override llm_provider from config",
+        )
+
+    pm_new = pm_sub.add_parser("new", help="Create a post-mortem note from the template")
+    pm_new.add_argument("title", help='Event title, e.g. "Sesame call with Jesse"')
+    pm_new.add_argument("--kind", choices=_pm_kinds, default="interview")
+    pm_new.add_argument("--date", default=None, help="Event date YYYY-MM-DD (default today)")
+    pm_new.add_argument("--org", default=None, help="Company, client or team")
+    pm_new.add_argument(
+        "--keyword", action="append", help="Word that finds related journal lines (repeatable)"
+    )
+    pm_new.add_argument(
+        "--link", action="append", help="Note to list under Sources (path, ID, title; repeatable)"
+    )
+    pm_new.add_argument(
+        "--quick", action="store_true", help="Short template: what happened, well, improve, impressions, outcome, next time"
+    )
+    pm_new.add_argument("--dir", default=None, help="Folder for the note (default <roam>/postmortems)")
+    pm_new.add_argument(
+        "--print", dest="print_only", action="store_true", help="Print the note instead of writing it"
+    )
+    _pm_common(pm_new, llm=False)
+
+    pm_list = pm_sub.add_parser("list", help="List post-mortem notes")
+    _pm_common(pm_list, llm=False)
+
+    pm_due = pm_sub.add_parser(
+        "due", help="Post-mortems not written up yet or with a pending outcome (exit 3 if any)"
+    )
+    pm_due.add_argument(
+        "--outcome-after-days",
+        type=int,
+        default=14,
+        help="Flag a pending outcome this many days after the event (default 14)",
+    )
+    _pm_common(pm_due, llm=False)
+
+    pm_draft = pm_sub.add_parser(
+        "draft", help="Ask the LLM to draft a post-mortem from journal entries around an event"
+    )
+    pm_draft.add_argument("title", help="Event title")
+    pm_draft.add_argument("--date", required=True, help="Event date YYYY-MM-DD")
+    pm_draft.add_argument("--kind", choices=_pm_kinds, default="interview")
+    pm_draft.add_argument("--org", default=None, help="Company, client or team")
+    pm_draft.add_argument(
+        "--about", action="append", help="Word that marks relevant journal lines (repeatable)"
+    )
+    pm_draft.add_argument("--from", dest="start", default=None, help="Window start (default date - 14d)")
+    pm_draft.add_argument("--to", dest="end", default=None, help="Window end (default date + 14d)")
+    pm_draft.add_argument(
+        "--prep", action="append", help="Prep note whose heading word counts show prep effort"
+    )
+    _pm_common(pm_draft, llm=True)
+
+    pm_pat = pm_sub.add_parser(
+        "patterns", help="Ask the LLM for patterns across post-mortems; writes a report"
+    )
+    pm_pat.add_argument("--kind", choices=_pm_kinds, default=None, help="Only this kind of event")
+    pm_pat.add_argument("--since", default=None, help="Only events on or after YYYY-MM-DD")
+    pm_pat.add_argument(
+        "--limit", type=int, default=12, help="Most recent events to include (default 12)"
+    )
+    _pm_common(pm_pat, llm=True)
 
     # memory command
     memory_parser = subparsers.add_parser("memory", help="Inspect the local memory database")

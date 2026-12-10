@@ -253,6 +253,38 @@ engineering-hub vault review consultant_manager --dry-run --prompt-out /tmp/prom
 
 `vault review` sends the note (or one heading or part of it), its linked notes' opening lines, the unlinked mentions the index found, and a catalogue of linkable notes, sized to `--max-context-tokens` (default 12000, enough for a local model). The model answers in JSON with suggestions of six kinds: `add_link`, `add_tag`, `add_alias`, `split`, `stale` and `fix`. Links to IDs that don't exist, links that are already there and duplicate tags or aliases are dropped before anything is written. The result goes to `outputs/note-reviews/<timestamp>-<note>.org` with a JSON sidecar. The review file has no `:ID:`, so org-roam does not index it, and each link suggestion carries a paste-ready `[[id:...][Title]]`. Edit the system prompt in `prompts/note-reviewer.txt`.
 
+### 8. Post-mortems for Interviews, Reports and Milestones
+
+`vault postmortem` captures a structured debrief as an org-roam note, then looks across your debriefs and the journal entries around them for patterns you can't see from up close. It never edits an existing note: `new` writes a new file and refuses to overwrite, and `draft` and `patterns` write to `outputs/`.
+
+```bash
+# Before the event: write a stub with a future date, so `due` can nudge you afterwards
+engineering-hub vault postmortem new "Sesame call with Jesse" --date 2026-12-11 \
+    --org Sesame --keyword Jesse --quick
+# Kinds: interview (default), presentation, report, milestone, project, other
+engineering-hub vault postmortem new "Q4 report submission" --kind report --date 2026-12-20 \
+    --link 20251119-sesame_interview_dsp_review
+
+# What's still open: past events with empty sections, or an outcome still "pending" after 14 days
+engineering-hub vault postmortem list
+engineering-hub vault postmortem due --outcome-after-days 14   # exit code 3 when something is due
+
+# Backfill an old event: the LLM drafts a debrief from journal entries around the date.
+# Prep notes given with --prep are summarised by heading size (prep vs. what was asked).
+engineering-hub vault postmortem draft "Sesame loop" --date 2025-12-18 \
+    --from 2025-11-15 --to 2026-01-05 --about sesame --about jesse \
+    --prep 20251119-sesame_interview_dsp_review --dry-run --prompt-out /tmp/pm.txt
+
+# Look across all post-mortems for strengths, gaps, prep mismatches and trends
+engineering-hub vault postmortem patterns --kind interview --since 2025-01-01
+```
+
+The template's sections are Context, Prep, What happened, What went well, What to improve, Prep vs. reality, Impressions, Outcome and feedback, and Next time (`--quick` keeps the six you'd fill in right after the event). Put paper notes and sketches under What happened. The note carries `#+filetags: :postmortem:<kind>:` and properties for kind, date, org, keywords, how it felt and outcome, which `patterns` reads.
+
+Both LLM commands fit `--max-context-tokens` (default 12000) and leave `--response-tokens` (default 4000) for the answer, so a local Qwen model with thinking on still has room for the JSON. `patterns` gives each event a digest of its post-mortem plus excerpts from journals 3 days before to 7 days after that mention the org or keywords. Every quote the model cites is checked against the note it names, unverified quotes are dropped, and a pattern needs evidence from two or more events or it's reported as a single-event observation. Reports go to `outputs/postmortem-reviews/` (drafts to `outputs/postmortem-drafts/`) with a JSON sidecar, and neither file has an `:ID:`. Edit the prompts in `prompts/postmortem-patterns.txt` and `prompts/postmortem-drafter.txt`.
+
+To make it a habit, run `due` from cron or launchd after work, for example `0 18 * * * engineering-hub vault postmortem due || osascript -e 'display notification "A post-mortem is due" with title "Engineering Hub"'`.
+
 ## Project Structure
 
 ```text
