@@ -285,6 +285,45 @@ Both LLM commands fit `--max-context-tokens` (default 12000) and leave `--respon
 
 To make it a habit, run `due` from cron or launchd after work, for example `0 18 * * * engineering-hub vault postmortem due || osascript -e 'display notification "A post-mortem is due" with title "Engineering Hub"'`.
 
+### 9. Director: Schedule and Review Queue
+
+The director runs the vault jobs on a schedule and holds agent writes to your journal in a review queue until you accept them. It never edits a note you wrote: accepted writes only append to, or replace, a section the agent owns in today's journal.
+
+```bash
+engineering-hub director status                 # jobs, last and next run, queue counts
+engineering-hub director run                    # run whatever is due now (cron/launchd)
+engineering-hub director run --job vault-health --dry-run
+engineering-hub director start                  # loop every director.tick_minutes
+
+engineering-hub director queue                  # pending writes first, then reports
+engineering-hub director show 3f2a              # full text of one item (any unique id prefix)
+engineering-hub director accept 3f2a 91c0       # apply writes, mark reports read
+engineering-hub director accept --reports       # clear all reports
+engineering-hub director reject 3f2a --reason "not useful"
+engineering-hub director queue --history        # what was accepted, rejected or superseded
+```
+
+Default jobs (override with `director.jobs`, see `config/config.example.yaml`):
+
+| Job | When | Output |
+|-----|------|--------|
+| `vault-health` | daily 07:00 | `outputs/director/vault-health-DATE.{md,json}` and a snapshot |
+| `postmortem-due` | daily 08:00 | `outputs/director/postmortems-due-DATE.md` when something is due |
+| `note-review` | daily 02:00 | one note per run to `outputs/note-reviews/`, newest first, each note at most once in 30 days |
+| `postmortem-patterns` | weekly, Sunday 03:00 | `outputs/postmortem-reviews/` |
+
+A slot missed while the laptop sleeps runs on the next tick. Each job's output is queued as a report, so `director queue` is the one place to see what came in. `note-review` and `postmortem-patterns` need the LLM; they are skipped (and say so) when no backend is configured.
+
+What goes through the queue when `director.queue_journal_writes` is on (the default):
+
+- Journaler morning briefings and `Cross-references` links
+- Task-Integrator questions and task proposals (ticked tasks you already approved are written straight away)
+- Orchestrator agent messages under `Engineering Hub Messages`
+
+Task status checkbox changes are not queued. A write is applied only when today's journal hasn't changed for `director.quiet_seconds` (default 120) and Emacs has no `.#file` lock or `#file#` autosave for it; the file is re-checked just before the replace, so an edit you make in between wins and the item stays pending. Doom Emacs turns lock files off, so keep the quiet window if you edit the journal for long stretches. Set `director.queue_journal_writes: false` to go back to direct writes.
+
+To run it unattended, add `*/15 * * * * engineering-hub director run` to cron, or a launchd agent with `StartInterval` 900. Use `ollama` as the provider for scheduled LLM jobs if the Journaler daemon already holds an MLX model, since each `director run` loads its own.
+
 ## Project Structure
 
 ```text
@@ -1590,7 +1629,9 @@ The Journaler writes to `<workspace_dir>/.journaler/`:
 ├── daily_summaries/     # End-of-day conversation summaries (YYYY-MM-DD.md)
 ├── background_queue/    # Daily JSON task queues extracted from briefings (YYYY-MM-DD.json)
 ├── agent_work_status/   # Daily background agent work status (YYYY-MM-DD.md)
-└── outputs/background/  # Background agent output files (YYYY-MM-DD/{task_id}.md)
+├── outputs/background/  # Background agent output files (YYYY-MM-DD/{task_id}.md)
+├── review_queue/        # Director queue: pending/ and done/ items (one JSON each)
+└── director/state.json  # Director job last-run times and reviewed notes
 ```
 
 `conversation.jsonl` is append-only and serves as the permanent audit trail. Archived and compressed turns are written here even after the in-memory history is cleared, so any day's conversation can be reconstructed from the log. Use **`engineering-hub journaler export`** to turn this file into org-mode: by default a deterministic **raw** transcript (headings plus `#+begin_src text` blocks per turn) on **stdout**; with **`--summarize`**, a single model pass adds **`* Summary`** and **`* Open TODOs`** (`- [ ]` items). In **`journaler chat`**, bare **`/export`** (no `-o` / `--note` / `--find-title` / `--new-node`) writes a new roam node under **`conversation_exports/`** instead of printing into the session. Target an existing file with **`--note`** or **`--find-title`** (substring match on `#+title:` under `org_journal_dir`'s parent), or **`--new-node`** to create a new org-roam node under that roam directory. Override the transcript path with **`--jsonl`**. See **`engineering-hub journaler export --help`** for all flags.

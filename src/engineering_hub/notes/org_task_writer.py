@@ -16,6 +16,7 @@ from pathlib import Path
 
 from engineering_hub.core.constants import TaskStatus
 from engineering_hub.core.models import AgentMessage, ParsedTask
+from engineering_hub.director.gate import gated_append, get_gate
 
 
 # Status suffix patterns (mirrors JournalWriter)
@@ -204,7 +205,22 @@ class OrgTaskWriter:
         org_path.write_text("\n".join(new_lines).rstrip() + "\n", encoding="utf-8")
 
     def _append_message_to_file(self, org_path: Path, message: AgentMessage) -> None:
-        """Append *message* to the Engineering Hub Messages section of *org_path*."""
+        """Append *message* to the Engineering Hub Messages section of *org_path*.
+
+        With the director's review queue on, the message waits there instead
+        (and lands at the end of the section when you accept it).
+        """
+        if get_gate() is not None:
+            first_line = (message.content.strip().splitlines() or ["message"])[0]
+            gated_append(
+                org_path,
+                _MESSAGES_HEADING.lstrip("* "),
+                self._format_org_message(message),
+                source=f"orchestrator.{message.agent}",
+                title=f"@{message.agent}: {first_line[:70]}",
+                create_journal=True,
+            )
+            return
         if not org_path.exists():
             # Create a minimal file so messages are not lost
             org_path.write_text(

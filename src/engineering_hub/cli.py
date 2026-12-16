@@ -421,9 +421,30 @@ def _apply_cli_overrides(settings: Settings, args: argparse.Namespace) -> Settin
     return settings.model_copy(update=overrides)
 
 
+def _configure_director_gate(settings: Settings) -> None:
+    """Route agent-written journal text into the director's review queue.
+
+    Off when ``director.queue_journal_writes`` is false; then agents write
+    straight into the journal as before.
+    """
+    from engineering_hub.director.gate import JournalGate, configure_gate
+    from engineering_hub.director.queue import ReviewQueue
+
+    if not settings.director_queue_journal_writes:
+        configure_gate(None)
+        return
+    configure_gate(
+        JournalGate(
+            ReviewQueue.for_state_dir(settings.journaler_state_dir),
+            quiet_seconds=settings.director_quiet_seconds,
+        )
+    )
+
+
 def cmd_start(args: argparse.Namespace) -> int:
     """Start the orchestrator."""
     settings = _apply_cli_overrides(load_settings(args.config), args)
+    _configure_director_gate(settings)
 
     if err := _validate_llm_settings(settings):
         return err
@@ -547,6 +568,7 @@ def cmd_status(args: argparse.Namespace) -> int:
 def cmd_run_once(args: argparse.Namespace) -> int:
     """Run once to process all pending tasks, then exit."""
     settings = _apply_cli_overrides(load_settings(args.config), args)
+    _configure_director_gate(settings)
 
     if err := _validate_llm_settings(settings):
         return err
@@ -2355,6 +2377,7 @@ def cmd_journaler(args: argparse.Namespace) -> int:
         return 1
 
     settings = load_settings(args.config)
+    _configure_director_gate(settings)
 
     needs_model = sub in ("start", "chat", "tui", "summarize") or (
         sub == "briefing" and not getattr(args, "latest", False)
@@ -4282,6 +4305,89 @@ def cmd_horn(args: argparse.Namespace) -> int:
     return 1
 
 
+def cmd_director(args: argparse.Namespace) -> int:
+    """Scheduled vault jobs and the review queue for agent changes."""
+    from engineering_hub.director import commands as dcmd
+    from engineering_hub.director.jobs import Director, DirectorState, load_job_specs
+    from engineering_hub.director.queue import ReviewQueue
+
+    settings = _apply_cli_overrides(load_settings(args.config), args)
+    sub = getattr(args, "director_command", None) or "status"
+    queue = ReviewQueue.for_state_dir(settings.journaler_state_dir)
+
+    def _out(text: str) -> None:
+        console.print(escape(text), highlight=False)
+
+    if sub == "queue":
+        return dcmd.run_queue_list(queue, history=args.history, out=_out)
+    if sub == "show":
+        return dcmd.run_show(queue, args.item, out=_out)
+    if sub == "accept":
+        return dcmd.run_accept(
+            queue,
+            args.items,
+            all_items=args.all,
+            reports_only=args.reports,
+            force=args.force,
+            out=_out,
+        )
+    if sub == "reject":
+        return dcmd.run_reject(
+            queue,
+            args.items,
+            all_items=args.all,
+            reports_only=args.reports,
+            reason=args.reason or "",
+            out=_out,
+        )
+
+    try:
+        specs = load_job_specs(settings.director_jobs)
+    except ValueError as exc:
+        console.print(f"[red]Error:[/red] {exc}")
+        return 1
+
+    roam_dir = (
+        Path(args.roam_dir).expanduser()
+        if getattr(args, "roam_dir", None)
+        else settings.org_journal_dir.parent
+    )
+    backend_factory = None
+    if sub in ("run", "start") and not getattr(args, "dry_run", False):
+        if any(s.enabled and s.uses_llm for s in specs) and _validate_llm_settings(settings) is None:
+            from engineering_hub.agents.backends import create_backend
+
+            def backend_factory():
+                return create_backend(settings)
+
+    director = Director(
+        specs=specs,
+        queue=queue,
+        state=DirectorState(settings.journaler_state_dir / "director" / "state.json"),
+        roam_dir=roam_dir,
+        output_dir=settings.output_dir,
+        state_dir=settings.journaler_state_dir,
+        backend_factory=backend_factory,
+        prompts_dir=settings.prompts_dir,
+        model_label=settings.llm_provider,
+        quiet_seconds=settings.director_quiet_seconds,
+    )
+
+    if sub == "status":
+        return dcmd.run_status(director, out=_out)
+    if sub == "run":
+        return director.run(
+            only=args.job or None, force=args.all_jobs, dry_run=args.dry_run, out=_out
+        )
+    if sub == "start":
+        return dcmd.run_loop(director, tick_minutes=settings.director_tick_minutes, out=_out)
+
+    console.print(
+        "[yellow]Usage:[/yellow] engineering-hub director {status|run|start|queue|show|accept|reject}"
+    )
+    return 1
+
+
 def main() -> int:
     """Main entry point."""
     parser = argparse.ArgumentParser(
@@ -4903,6 +5009,70 @@ def main() -> int:
     search_p.add_argument("query", help="Search query")
     search_p.add_argument("--k", type=int, default=5, help="Max results")
 
+    # director command
+    director_parser = subparsers.add_parser(
+        "director",
+        help="Scheduled vault jobs and one review queue for agent changes to your notes",
+    )
+    director_sub = director_parser.add_subparsers(dest="director_command")
+
+    director_sub.add_parser("status", help="Jobs, when they last ran and what is queued")
+
+    d_run = director_sub.add_parser(
+        "run", help="Run jobs that are due now (for cron/launchd), then exit"
+    )
+    d_run.add_argument("--job", action="append", help="Run this job now, due or not (repeatable)")
+    d_run.add_argument("--all-jobs", action="store_true", help="Run every enabled job now")
+    d_run.add_argument(
+        "--dry-run", action="store_true", help="Say what would run; no model calls, nothing queued"
+    )
+    d_run.add_argument(
+        "--roam-dir", default=None, help="Org-roam root (default: parent of org_journal_dir)"
+    )
+    d_run.add_argument(
+        "--llm-provider",
+        dest="llm_provider_override",
+        choices=["anthropic", "mlx", "ollama"],
+        help="Override llm_provider from config",
+    )
+
+    d_start = director_sub.add_parser(
+        "start", help="Keep running and run jobs as they come due (director.tick_minutes)"
+    )
+    d_start.add_argument(
+        "--roam-dir", default=None, help="Org-roam root (default: parent of org_journal_dir)"
+    )
+    d_start.add_argument(
+        "--llm-provider",
+        dest="llm_provider_override",
+        choices=["anthropic", "mlx", "ollama"],
+        help="Override llm_provider from config",
+    )
+
+    d_queue = director_sub.add_parser("queue", help="List what is waiting for you")
+    d_queue.add_argument("--history", action="store_true", help="Show recently resolved items")
+
+    d_show = director_sub.add_parser("show", help="Show one queued item in full")
+    d_show.add_argument("item", help="Item id (the first few characters are enough)")
+
+    for name, verb in (("accept", "Apply"), ("reject", "Drop")):
+        p = director_sub.add_parser(
+            name,
+            help=f"{verb} queued items"
+            + (" (journal text is written; reports are marked read)" if name == "accept" else ""),
+        )
+        p.add_argument("items", nargs="*", help="Item ids")
+        p.add_argument("--all", action="store_true", help="Every pending item")
+        p.add_argument("--reports", action="store_true", help="Every pending report")
+        if name == "accept":
+            p.add_argument(
+                "--force",
+                action="store_true",
+                help="Write even if Emacs shows unsaved changes to the file",
+            )
+        else:
+            p.add_argument("--reason", default=None, help="Why, kept in the history")
+
     diag_parser = subparsers.add_parser(
         "diagnostic",
         help="Diagnostic utilities (context pipeline, etc.)",
@@ -4978,6 +5148,7 @@ def main() -> int:
         "load": cmd_load,
         "zettel": cmd_zettel,
         "vault": cmd_vault,
+        "director": cmd_director,
         "horn": cmd_horn,
         "memory": cmd_memory,
         "weekly-review": cmd_weekly_review,

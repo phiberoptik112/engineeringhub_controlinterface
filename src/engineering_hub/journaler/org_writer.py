@@ -282,6 +282,72 @@ def _create_timesheet_reference_file(path: Path, now: datetime | None = None) ->
 
 
 # ---------------------------------------------------------------------------
+# Pure text transforms (shared with the director's review queue)
+# ---------------------------------------------------------------------------
+
+
+def _find_section(raw: str, heading: str) -> tuple[int, int] | None:
+    """Return ``(body_start, body_end)`` for the first ``* <heading>``, or None."""
+    heading_pattern = re.compile(
+        r"^(\*+)\s+" + re.escape(heading) + r"\s*$", re.MULTILINE
+    )
+    match = heading_pattern.search(raw)
+    if not match:
+        return None
+    star_count = len(match.group(1))
+    rest_start = match.end()
+    next_heading = re.compile(r"^\*{1," + str(star_count) + r"}\s+", re.MULTILINE)
+    next_match = next_heading.search(raw, rest_start)
+    return rest_start, (next_match.start() if next_match else len(raw))
+
+
+def append_under_heading_text(
+    raw: str,
+    heading: str,
+    text: str,
+    create_heading_if_missing: bool = True,
+) -> str | None:
+    """Return *raw* with *text* appended at the end of ``* <heading>``'s section.
+
+    Returns None when the heading is missing and ``create_heading_if_missing``
+    is False.  Does no I/O; :func:`append_to_heading` is the file wrapper.
+    """
+    text_block = "\n" + text.strip() + "\n"
+    span = _find_section(raw, heading)
+    if span is not None:
+        rest_start, insert_pos = span
+        section = raw[rest_start:insert_pos].rstrip("\n")
+        return raw[:rest_start] + section + text_block + raw[insert_pos:]
+    if create_heading_if_missing:
+        return raw.rstrip("\n") + f"\n\n* {heading}\n{text_block}"
+    return None
+
+
+def upsert_section_text(raw: str, heading: str, text: str) -> tuple[str, bool]:
+    """Return ``(new_raw, existed)`` with ``* <heading>``'s body replaced by *text*.
+
+    The heading is created at the end when missing.  Does no I/O;
+    :func:`upsert_section_in_heading` is the file wrapper.
+    """
+    text_block = "\n" + text.strip() + "\n"
+    span = _find_section(raw, heading)
+    if span is not None:
+        rest_start, insert_end = span
+        return raw[:rest_start] + text_block + raw[insert_end:], True
+    return raw.rstrip("\n") + f"\n\n* {heading}\n{text_block}", False
+
+
+def ensure_journal_file(path: Path) -> bool:
+    """Create a minimal daily journal file at *path* if missing (True if created)."""
+    return _create_journal_file(path)
+
+
+def today_journal_path(journal_dir: Path) -> Path:
+    """Return today's ``YYYY-MM-DD.org`` path under *journal_dir* (resolved)."""
+    return _today_journal_path(journal_dir.expanduser().resolve())
+
+
+# ---------------------------------------------------------------------------
 # Public API
 # ---------------------------------------------------------------------------
 
@@ -348,28 +414,10 @@ def append_to_heading(
     except OSError as exc:
         return False, f"Could not read {path.name}: {exc}"
 
-    heading_pattern = re.compile(
-        r"^(\*+)\s+" + re.escape(heading) + r"\s*$", re.MULTILINE
+    new_raw = append_under_heading_text(
+        raw, heading, text, create_heading_if_missing=create_heading_if_missing
     )
-    match = heading_pattern.search(raw)
-
-    text_block = "\n" + text.strip() + "\n"
-
-    if match:
-        star_count = len(match.group(1))
-        # Find the next heading at the same or higher level
-        rest_start = match.end()
-        next_heading = re.compile(
-            r"^\*{1," + str(star_count) + r"}\s+", re.MULTILINE
-        )
-        next_match = next_heading.search(raw, rest_start)
-        insert_pos = next_match.start() if next_match else len(raw)
-        # Ensure a blank line before insertion
-        section = raw[rest_start:insert_pos].rstrip("\n")
-        new_raw = raw[:rest_start] + section + text_block + raw[insert_pos:]
-    elif create_heading_if_missing:
-        new_raw = raw.rstrip("\n") + f"\n\n* {heading}\n{text_block}"
-    else:
+    if new_raw is None:
         return False, f"Heading '* {heading}' not found in {path.name}"
 
     try:
@@ -438,24 +486,10 @@ def upsert_section_in_heading(
     except OSError as exc:
         return False, f"Could not read {path.name}: {exc}"
 
-    heading_pattern = re.compile(
-        r"^(\*+)\s+" + re.escape(heading) + r"\s*$", re.MULTILINE
-    )
-    match = heading_pattern.search(raw)
-    text_block = "\n" + text.strip() + "\n"
-
-    if match:
-        star_count = len(match.group(1))
-        rest_start = match.end()
-        next_heading = re.compile(
-            r"^\*{1," + str(star_count) + r"}\s+", re.MULTILINE
-        )
-        next_match = next_heading.search(raw, rest_start)
-        insert_end = next_match.start() if next_match else len(raw)
-        new_raw = raw[:rest_start] + text_block + raw[insert_end:]
+    new_raw, existed = upsert_section_text(raw, heading, text)
+    if existed:
         message = f"Updated '* {heading}' in {path.name}"
     else:
-        new_raw = raw.rstrip("\n") + f"\n\n* {heading}\n{text_block}"
         message = f"Created '* {heading}' in {path.name}"
 
     try:

@@ -197,6 +197,25 @@ zettelkasten:
   link_top_k: 5
   link_similarity_threshold: 0.75
 
+# ── Director: schedule and review queue ───────────────────────────
+# `engineering-hub director run` (from cron/launchd) or `director start` runs
+# the vault jobs on a schedule. With queue_journal_writes on, agent writes to
+# the journal (briefings, cross-references, Task-Integrator questions and
+# proposals, Orchestrator messages) wait in .journaler/review_queue until you
+# `director accept` them. Set it to false to restore direct writes.
+director:
+  queue_journal_writes: true
+  quiet_seconds: 120      # skip a file edited this recently (or locked by Emacs)
+  tick_minutes: 5         # loop interval for `director start`
+  # Omit `jobs` to use the defaults shown here.
+  # jobs:
+  #   - {name: vault-health, job: vault-health, every: daily, at: "07:00"}
+  #   - {name: postmortem-due, job: postmortem-due, every: daily, at: "08:00"}
+  #   - {name: note-review, job: note-review, every: daily, at: "02:00", notes_per_run: 1,
+  #      cooldown_days: 30, min_words: 80, skip_dirs: [timesheets]}
+  #   - {name: postmortem-patterns, job: postmortem-patterns, every: weekly, weekday: sun, at: "03:00"}
+  #   - {name: health-every-6h, job: vault-health, every: 6h, enabled: false}
+
 # ── PDF reference corpus (libraryfiles-corpus) ───────────────────
 # Install in the same venv: pip install -e /path/to/libraryfiles_corpus
 # Uses ollama.host / ollama.embed_model above for query-time embeddings.

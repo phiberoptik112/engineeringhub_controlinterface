@@ -18,6 +18,7 @@ from typing import TYPE_CHECKING, Any
 import schedule
 
 from engineering_hub.config.settings import Settings
+from engineering_hub.director.gate import gated_upsert_in_today_journal
 from engineering_hub.journaler.briefing_tasks import (
     BackgroundWorkQueue,
     BriefingTaskExtractor,
@@ -37,7 +38,6 @@ from engineering_hub.journaler.model_profiles import (
 )
 from engineering_hub.journaler.models import ContextSnapshot
 from engineering_hub.journaler.output_limit import OutputLimitConfig
-from engineering_hub.journaler.org_writer import upsert_section_in_today_journal
 from engineering_hub.journaler.prompts import (
     build_skills_block,
     build_workspace_layout,
@@ -620,10 +620,20 @@ def _write_briefing_to_journal(
     heading: str,
     text: str,
 ) -> None:
-    """Upsert briefing content into today's org journal (non-fatal on failure)."""
+    """Upsert briefing content into today's org journal (non-fatal on failure).
+
+    When the director's review queue is on, the briefing waits there for you to
+    accept it instead of being written into the journal straight away.
+    """
     if not config.briefing_append_to_journal:
         return
-    ok, msg = upsert_section_in_today_journal(config.journal_dir, heading, text)
+    ok, msg = gated_upsert_in_today_journal(
+        config.journal_dir,
+        heading,
+        text,
+        source="journaler.briefing",
+        title=f"{heading} for {date.today().isoformat()}",
+    )
     if ok:
         logger.info("Briefing appended to org journal: %s", msg)
     else:
