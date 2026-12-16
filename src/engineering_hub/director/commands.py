@@ -172,6 +172,8 @@ def run_status(director: Director, *, out: Printer = print) -> int:
             "due now" if nxt == now else f"next {nxt:%a %b %d %H:%M}" if nxt else "?"
         )
         llm = " (LLM)" if spec.uses_llm else ""
+        if spec.uses_llm and spec.options.get("model"):
+            llm = f" ({spec.options['model']})"
         last_s = f"last {last:%b %d %H:%M} {'ok' if rec.get('ok') else 'FAILED'}" if last else "never run"
         out(f"  {spec.name:<22}{llm:<6} {spec.describe():<26} {last_s:<26} {state}")
         if rec.get("summary"):

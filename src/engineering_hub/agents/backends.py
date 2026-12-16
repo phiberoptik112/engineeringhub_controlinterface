@@ -6,6 +6,7 @@ Anthropic API, local MLX models, or a remote Ollama server transparently.
 
 from __future__ import annotations
 
+import json
 import logging
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -16,6 +17,7 @@ import requests
 
 from engineering_hub.core.constants import AgentType
 from engineering_hub.core.exceptions import LLMBackendError
+from engineering_hub.llm.messages import to_ollama_messages
 
 if TYPE_CHECKING:
     from engineering_hub.agents.registry import AgentRegistry
@@ -268,6 +270,19 @@ class MLXBackend:
 # ---------------------------------------------------------------------------
 
 
+def _tool_args(value: Any) -> dict[str, Any]:
+    """Ollama usually returns tool arguments as an object; some models send a JSON string."""
+    if isinstance(value, dict):
+        return value
+    if isinstance(value, str) and value.strip():
+        try:
+            parsed = json.loads(value)
+        except json.JSONDecodeError:
+            return {"input": value}
+        return parsed if isinstance(parsed, dict) else {"input": parsed}
+    return {}
+
+
 @dataclass
 class OllamaSamplingConfig:
     """Sampling parameters for Ollama generation."""
@@ -289,11 +304,30 @@ class OllamaBackend:
         model: str = "llama3.1:8b",
         timeout: int = 120,
         sampling: OllamaSamplingConfig | None = None,
+        think: bool | str | None = None,
     ) -> None:
         self._host = host.rstrip("/")
         self._model = model
         self._timeout = timeout
         self._sampling = sampling or OllamaSamplingConfig()
+        # ``think``: None leaves the model's default; True/False or a level
+        # ("low", "medium", "high") is sent as Ollama's ``think`` field.  With
+        # thinking on, Ollama returns the reasoning in ``message.thinking`` and
+        # only the answer in ``message.content``.
+        self._think = think
+        self.last_usage: dict[str, int] = {}
+        self.last_thinking: str = ""
+
+    @property
+    def model(self) -> str:
+        return self._model
+
+    def _record(self, data: dict[str, Any]) -> None:
+        self.last_usage = {
+            "prompt_tokens": int(data.get("prompt_eval_count") or 0),
+            "output_tokens": int(data.get("eval_count") or 0),
+        }
+        self.last_thinking = str((data.get("message") or {}).get("thinking") or "")
 
     def complete(self, system: str, user_message: str, max_tokens: int) -> str:
         messages: list[dict[str, str]] = [
@@ -310,6 +344,8 @@ class OllamaBackend:
                 "top_p": self._sampling.top_p,
             },
         }
+        if self._think is not None:
+            payload["think"] = self._think
         try:
             resp = requests.post(
                 f"{self._host}/api/chat",
@@ -318,6 +354,7 @@ class OllamaBackend:
             )
             resp.raise_for_status()
             data = resp.json()
+            self._record(data)
             content: str = data.get("message", {}).get("content", "")
             return content
         except requests.ConnectionError as exc:
@@ -361,7 +398,8 @@ class OllamaBackend:
 
         payload: dict[str, Any] = {
             "model": self._model,
-            "messages": [{"role": "system", "content": system}] + messages,
+            "messages": [{"role": "system", "content": system}]
+            + to_ollama_messages(messages),
             "tools": ollama_tools,
             "stream": False,
             "options": {
@@ -370,6 +408,8 @@ class OllamaBackend:
                 "num_predict": max_tokens,
             },
         }
+        if self._think is not None:
+            payload["think"] = self._think
         try:
             resp = requests.post(
                 f"{self._host}/api/chat",
@@ -378,6 +418,7 @@ class OllamaBackend:
             )
             resp.raise_for_status()
             data = resp.json()
+            self._record(data)
         except requests.ConnectionError as exc:
             raise LLMBackendError(
                 f"Cannot reach Ollama at {self._host}. Start it with: ollama serve",
@@ -396,18 +437,31 @@ class OllamaBackend:
             ToolCall(
                 id=tc.get("id", f"call_{i}"),
                 name=tc["function"]["name"],
-                arguments=tc["function"]["arguments"],
+                arguments=_tool_args(tc["function"].get("arguments")),
             )
             for i, tc in enumerate(msg.get("tool_calls") or [])
         ]
         text: str | None = msg.get("content") or None
         stop: str = "tool_use" if tool_calls else (data.get("done_reason") or "end_turn")
 
+        # AgentWorker's tool loop echoes ``raw["content"]`` back as the assistant
+        # turn (Anthropic block shape); give it that shape so the next request
+        # can be translated back to Ollama's tool_calls by to_ollama_messages.
+        blocks: list[dict[str, Any]] = []
+        if text:
+            blocks.append({"type": "text", "text": text})
+        for call in tool_calls:
+            blocks.append(
+                {"type": "tool_use", "id": call.id, "name": call.name, "input": call.arguments}
+            )
+        raw = dict(data)
+        raw["content"] = blocks
+
         return ToolAwareResponse(
             text=text,
             tool_calls=tool_calls,
             stop_reason=stop,
-            raw=data,
+            raw=raw,
         )
 
     def test_connection(self) -> bool:

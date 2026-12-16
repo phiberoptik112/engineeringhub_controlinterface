@@ -327,6 +327,33 @@ The topic and up to `--passages` (default 8) passages go to the model in one cal
 
 Briefs go to `outputs/librarian/librarian-<timestamp>.org` with a JSON sidecar, with `[[id:...]]` links to each passage's note or heading. Topics already briefed and unchanged are skipped (`outputs/librarian/briefed.json`; `--redo` to brief them again). A short digest goes to `.journaler/librarian/<date>.md` and the Journaler adds it to its chat context, so you can ask about what came up. The director runs it every morning (`librarian` job below) and queues one report per topic that found something. Edit the system prompt in `prompts/librarian.txt`.
 
+### 11. Model Profiles: DeepSeek on Ollama Cloud, Qwen Locally
+
+`llm_profiles` names extra models next to the global `llm_provider`, so one job can run on a bigger model without moving everything. DeepSeek V4.1 Flash is too large for a laptop, but Ollama Cloud serves it through the local Ollama you already run:
+
+```bash
+ollama signin                               # once, on the Mac
+ollama pull deepseek-v4.1-flash:cloud       # registers the cloud tag; nothing large downloads
+```
+
+Then add the profiles from `config/config.example.yaml` and pick one per command or job:
+
+```bash
+engineering-hub vault librarian --model deepseek-cloud
+engineering-hub vault review "Acoustics Lab" --model deepseek-cloud
+engineering-hub vault eval --note "Acoustics Lab" --note 2026-12-15 --models qwen-local,deepseek-cloud
+engineering-hub vault usage                 # this month's calls, tokens and cost per profile
+/agent blender --backend deepseek-cloud add a 6x4x2.7m room box named ConferenceRoom_A
+```
+
+In `director.jobs`, add `model: deepseek-cloud` to a job; the profile's `max_input_tokens` and `response_tokens` become that job's budgets unless the job sets its own.
+
+- **Privacy:** a profile is a cloud one when its tag ends in `cloud`, its provider is `anthropic`, or it sets `cloud: true`. Notes with a tag in `llm_privacy.private_tags` (default `private`) or under `llm_privacy.private_dirs` are left out of everything sent to a cloud profile: they are never picked, never quoted as context, and naming one gives an error that suggests a local profile. Local profiles and the global provider see the whole vault, as before.
+- **Spend:** every profile call is logged to `.journaler/llm_usage.jsonl` with tokens (from Ollama's counts, or estimated) and the cost from `price_in_per_m` / `price_out_per_m`. With `monthly_cap_usd`, calls stop once the month's spend reaches the cap.
+- **Fallback:** with `fallback: qwen-local`, an error or the cap sends the call to that profile instead. A local profile never falls back to a cloud one.
+- **Eval:** `vault eval` reviews the same notes with each model from the same context and writes `outputs/model-evals/eval-*.org` with the answers labelled A, B… in a shuffled order, plus a folded key with parse rate, kept and dropped suggestions, time, tokens and cost. Private notes are reviewed by local models only.
+- **Tools:** Ollama tool calls now work across turns (the agent loop's tool results are sent back in Ollama's format), so tool-use agents such as `@blender` run on an Ollama profile. `/agent blender` routed from plain chat still adds `--backend claude`; type `--backend deepseek-cloud` to use the profile instead.
+
 ## Project Structure
 
 ```text
@@ -2031,6 +2058,12 @@ blender:
 ```
 
 Natural-language routing to `@blender` (when not in propose mode) also appends `--backend claude` automatically.
+
+With a tool-capable Ollama model profile (see [Model Profiles](#11-model-profiles-deepseek-on-ollama-cloud-qwen-locally)), Blender tools also work without Claude:
+
+```text
+/agent blender --backend deepseek-cloud list mesh objects and add a 1m cube at the origin
+```
 
 ### MCP proxy (optional)
 
