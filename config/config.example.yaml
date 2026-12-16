@@ -12,8 +12,9 @@ llm_provider: "anthropic"
 # Named models that director jobs (`model:`), vault commands (`--model`),
 # `vault eval --models` and `/agent ... --backend <name>` can pick, while
 # everything else keeps using llm_provider above. A profile whose model tag
-# ends in "cloud" (or provider anthropic, or cloud: true) sends prompts off
-# this machine: notes matched by llm_privacy are never sent to it.
+# ends in "cloud" (or provider anthropic, an openai host that isn't localhost,
+# or cloud: true) sends prompts off this machine: notes matched by llm_privacy
+# are never sent to it.
 #
 # Ollama Cloud setup on the Mac (once): `ollama signin`, then
 # `ollama pull deepseek-v4.1-flash:cloud`. Calls still go to the local Ollama
@@ -34,6 +35,30 @@ llm_provider: "anthropic"
 #     price_out_per_m: 1.20
 #     monthly_cap_usd: 5          # stop calling it this month once reached
 #     fallback: qwen-local        # on errors or the cap (never local -> cloud)
+#
+#   # --- Large local models for a 128 GB Mac (sizes from ollama.com, Dec 2026) ---
+#   qwen-122b:                    # `ollama pull qwen3.5:122b-a10b`: 81 GB, images + tools
+#     provider: ollama
+#     model: "qwen3.5:122b-a10b"
+#     max_input_tokens: 32000     # keep context modest: the weights already use ~81 GB
+#     response_tokens: 6000
+#     timeout: 600
+#   gpt-oss-120b:                 # `ollama pull gpt-oss:120b`: 65 GB, text + tools
+#     provider: ollama
+#     model: "gpt-oss:120b"
+#     timeout: 600
+#   # DeepSeek on the Mac itself, served by llama-server, oMLX or LM Studio
+#   # (any OpenAI-compatible /v1 server). A host other than localhost counts
+#   # as cloud unless you add `cloud: false`.
+#   deepseek-local:
+#     provider: openai
+#     host: "http://localhost:8080/v1"   # llama-server's default; oMLX uses :8000/v1
+#     model: "deepseek-v4.1-flash"       # whatever name the server lists at /v1/models
+#     think: "high"                      # sent as reasoning_effort; omit for the default
+#     timeout: 1800                      # SSD-streamed builds are slow
+#     max_input_tokens: 32000
+#     response_tokens: 8000
+#     # api_key_env: MY_SERVER_TOKEN     # only if the server wants a bearer token
 #
 # llm_privacy:
 #   private_tags: ["private"]     # #+filetags that keep a note off cloud profiles

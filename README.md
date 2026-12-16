@@ -348,18 +348,31 @@ engineering-hub vault usage                 # this month's calls, tokens and cos
 
 In `director.jobs`, add `model: deepseek-cloud` to a job; the profile's `max_input_tokens` and `response_tokens` become that job's budgets unless the job sets its own.
 
-- **Privacy:** a profile is a cloud one when its tag ends in `cloud`, its provider is `anthropic`, or it sets `cloud: true`. Notes with a tag in `llm_privacy.private_tags` (default `private`) or under `llm_privacy.private_dirs` are left out of everything sent to a cloud profile: they are never picked, never quoted as context, and naming one gives an error that suggests a local profile. Local profiles and the global provider see the whole vault, as before.
+- **Privacy:** a profile is a cloud one when its tag ends in `cloud`, its provider is `anthropic`, it is `provider: openai` with a host other than localhost, or it sets `cloud: true`. Notes with a tag in `llm_privacy.private_tags` (default `private`) or under `llm_privacy.private_dirs` are left out of everything sent to a cloud profile: they are never picked, never quoted as context, and naming one gives an error that suggests a local profile. Local profiles and the global provider see the whole vault, as before.
 - **Spend:** every profile call is logged to `.journaler/llm_usage.jsonl` with tokens (from Ollama's counts, or estimated) and the cost from `price_in_per_m` / `price_out_per_m`. With `monthly_cap_usd`, calls stop once the month's spend reaches the cap.
 - **Fallback:** with `fallback: qwen-local`, an error or the cap sends the call to that profile instead. A local profile never falls back to a cloud one.
 - **Eval:** `vault eval` reviews the same notes with each model from the same context and writes `outputs/model-evals/eval-*.org` with the answers labelled A, B… in a shuffled order, plus a folded key with parse rate, kept and dropped suggestions, time, tokens and cost. Private notes are reviewed by local models only.
 - **Tools:** Ollama tool calls now work across turns (the agent loop's tool results are sent back in Ollama's format), so tool-use agents such as `@blender` run on an Ollama profile. `/agent blender` routed from plain chat still adds `--backend claude`; type `--backend deepseek-cloud` to use the profile instead.
+
+#### Large models on a 128 GB Mac
+
+The same profiles can point at big local models. What fits, from the model pages (December 2026):
+
+| Profile | Model | Memory | Notes |
+|---|---|---|---|
+| `qwen-122b` | `qwen3.5:122b-a10b` (Ollama) | 81 GB | Images and tools, 256K context. The best local fit for the librarian, patterns and `@blender`. |
+| `gpt-oss-120b` | `gpt-oss:120b` (Ollama) | 65 GB | Text and tools, 128K context. |
+| `deepseek-local` | DeepSeek V4.1 Flash GGUF via `llama-server` (`provider: openai`) | Backbone 121–138 GB at 1.75–2 bits, plus a 111 GB Engram table read from SSD | Larger than RAM: runs only with SSD streaming or MoE offloading. Needs 230–300 GB of free disk. Speed on a Mac is unpublished; expect it to be slow. |
+| `deepseek-local` | DeepSeek V4 Flash 0731 2.4-bit via oMLX (`provider: openai`, `host: http://localhost:8000/v1`) | 93 GB on disk, ~80 GB peak | The older 284B Flash, text only. Its model card reports 31–36 tokens/s on an M5 Max 128 GB. |
+
+Ollama's own local DeepSeek V4.1 Flash tags are 511 GB (MXFP8), so they don't fit; keep `deepseek-cloud` for the full model. Only one of these big models fits in memory at a time, and macOS lets the GPU use about three quarters of RAM by default. `provider: openai` talks to any OpenAI-compatible `/v1/chat/completions` server, with tool calls, so `/agent blender --backend deepseek-local` works too once the server is running.
 
 ## Project Structure
 
 ```text
 engineeringhub_controlinterface/
 ├── src/engineering_hub/
-│   ├── agents/          # Agent backends (Anthropic, MLX, Ollama), worker, prompts
+│   ├── agents/          # Agent backends (Anthropic, MLX, Ollama; OpenAI-compatible servers live in llm/), worker, prompts
 │   ├── cli.py           # Command-line interface
 │   ├── config/          # Settings (pydantic-settings) and YAML loader
 │   ├── container/       # Docker container execution

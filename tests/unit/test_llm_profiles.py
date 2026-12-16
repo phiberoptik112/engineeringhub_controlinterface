@@ -123,7 +123,7 @@ def test_profile_parsing_cloud_detection_and_cost() -> None:
     assert LLMProfile.from_dict("x", {"provider": "ollama", "model": "m", "cloud": True}).is_cloud
     assert cloud.cost(1_000_000, 500_000) == pytest.approx(0.9)
     with pytest.raises(LLMBackendError):
-        LLMProfile.from_dict("bad", {"provider": "openai"})
+        LLMProfile.from_dict("bad", {"provider": "gemini"})
 
 
 def test_unknown_profile_names_the_known_ones(tmp_path: Path) -> None:

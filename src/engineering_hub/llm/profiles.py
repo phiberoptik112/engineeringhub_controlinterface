@@ -6,6 +6,10 @@ A *profile* names one model on one provider with its own token budgets, e.g.::
       qwen-local:
         provider: mlx
         model: mlx-community/Qwen3.5-35B-A3B-4bit
+      deepseek-local:            # llama-server / oMLX on this Mac
+        provider: openai
+        host: http://localhost:8080/v1
+        model: deepseek-v4.1-flash
       deepseek-cloud:
         provider: ollama
         model: deepseek-v4.1-flash:cloud
@@ -40,7 +44,7 @@ from engineering_hub.core.exceptions import LLMBackendError
 logger = logging.getLogger(__name__)
 
 CHARS_PER_TOKEN = 3  # same rough estimate the vault reviewers use
-PROVIDERS = ("ollama", "anthropic", "mlx")
+PROVIDERS = ("ollama", "anthropic", "mlx", "openai")
 
 
 class SpendCapReached(LLMBackendError):
@@ -69,6 +73,7 @@ class LLMProfile:
     price_in_per_m: float = 0.0
     price_out_per_m: float = 0.0
     monthly_cap_usd: float | None = None
+    api_key_env: str | None = None
 
     @classmethod
     def from_dict(cls, name: str, data: dict[str, Any]) -> LLMProfile:
@@ -101,15 +106,25 @@ class LLMProfile:
             price_in_per_m=float(data.get("price_in_per_m") or 0.0),
             price_out_per_m=float(data.get("price_out_per_m") or 0.0),
             monthly_cap_usd=_opt_float("monthly_cap_usd"),
+            api_key_env=str(data["api_key_env"]) if data.get("api_key_env") else None,
         )
 
     @property
     def is_cloud(self) -> bool:
-        """True when prompts leave the machine (Anthropic, or an Ollama cloud tag)."""
+        """True when prompts leave the machine.
+
+        Anthropic, an Ollama ``:cloud`` tag, or an OpenAI-compatible server that
+        isn't on this machine's loopback address.  ``cloud:`` in the profile
+        overrides the guess.
+        """
         if self.cloud is not None:
             return bool(self.cloud)
         if self.provider == "anthropic":
             return True
+        if self.provider == "openai":
+            from engineering_hub.llm.openai_compat import is_local_host
+
+            return not is_local_host(self.host or "http://localhost:8080/v1")
         return self.provider == "ollama" and self.model.lower().endswith("cloud")
 
     @property
@@ -473,6 +488,20 @@ class ProfileRegistry:
 
 def _default_builder(profile: LLMProfile, settings: Any) -> Any:
     """Construct the real backend for *profile* (imports happen here, lazily)."""
+    if profile.provider == "openai":
+        # Import-light: no Anthropic SDK or MLX needed for this provider.
+        from engineering_hub.llm.openai_compat import OpenAICompatBackend
+
+        think = profile.think
+        return OpenAICompatBackend(
+            host=profile.host or "http://localhost:8080/v1",
+            model=profile.model,
+            timeout=profile.timeout or 600,
+            temperature=profile.temperature,
+            top_p=profile.top_p,
+            reasoning_effort=think if isinstance(think, str) else None,
+            api_key_env=profile.api_key_env,
+        )
     from engineering_hub.agents import backends as b
 
     s = settings
