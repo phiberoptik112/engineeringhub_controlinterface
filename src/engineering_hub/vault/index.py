@@ -42,6 +42,8 @@ DEFAULT_EXCLUDE_DIRS: frozenset[str] = frozenset(
         # Output of ``engineering-hub vault postmortem draft|patterns``.
         "postmortem-drafts",
         "postmortem-reviews",
+        # Output of ``engineering-hub vault links suggest``.
+        "link-suggestions",
     }
 )
 
