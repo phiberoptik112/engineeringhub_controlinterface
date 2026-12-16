@@ -1,5 +1,9 @@
 """Scheduled jobs the director runs over the vault, and when they are due.
 
+Jobs: ``vault-health``, ``note-review``, ``postmortem-due``,
+``postmortem-patterns`` and ``librarian`` (back-references for the newest
+journal topics).
+
 A job is one of the existing read-only vault commands run on a timer.  Each
 run writes its usual output file outside your notes and drops a ``report``
 item in the review queue, so there is one place to see what came in.
@@ -33,12 +37,20 @@ logger = logging.getLogger(__name__)
 
 Printer = Callable[[str], None]
 
-JOB_KINDS = ("vault-health", "note-review", "postmortem-due", "postmortem-patterns")
-LLM_JOB_KINDS = ("note-review", "postmortem-patterns")
+JOB_KINDS = ("vault-health", "note-review", "postmortem-due", "postmortem-patterns", "librarian")
+LLM_JOB_KINDS = ("note-review", "postmortem-patterns", "librarian")
 WEEKDAYS = ("mon", "tue", "wed", "thu", "fri", "sat", "sun")
 _HOURS_RE = re.compile(r"^\s*(\d+(?:\.\d+)?)\s*h(?:ours?)?\s*$", re.IGNORECASE)
 
 DEFAULT_JOBS: list[dict[str, Any]] = [
+    {
+        "name": "librarian",
+        "job": "librarian",
+        "every": "daily",
+        "at": "06:30",
+        "days": 2,
+        "topics_per_run": 5,
+    },
     {"name": "vault-health", "job": "vault-health", "every": "daily", "at": "07:00"},
     {"name": "postmortem-due", "job": "postmortem-due", "every": "daily", "at": "08:00"},
     {"name": "note-review", "job": "note-review", "every": "daily", "at": "02:00", "notes_per_run": 1},
@@ -93,7 +105,8 @@ class JobSpec:
 
     @property
     def uses_llm(self) -> bool:
-        return self.kind in LLM_JOB_KINDS
+        # ``use_model: false`` runs an LLM job on keyword matches alone (librarian).
+        return self.kind in LLM_JOB_KINDS and self.options.get("use_model", True) is not False
 
     def describe(self) -> str:
         if self.every == "daily":
@@ -441,6 +454,77 @@ def run_postmortem_patterns_job(spec: JobSpec, ctx: JobContext) -> JobResult:
     return JobResult(True, counts or ("dry run" if ctx.dry_run else "report written"), reports)
 
 
+def run_librarian_job(spec: JobSpec, ctx: JobContext) -> JobResult:
+    """Brief the newest journal topics with back-references; one report per topic.
+
+    Options: ``days`` (journal days to read, default 2), ``topics_per_run``
+    (5), ``passages`` (8), ``min_score``, ``use_model`` (true),
+    ``max_context_tokens`` (8000), ``response_tokens`` (4000).  Topics already
+    briefed and unchanged are skipped, so a daily run only briefs what is new.
+    """
+    from engineering_hub.vault.commands import run_librarian
+
+    out_dir = ctx.output_dir / "librarian"
+    before = _snapshot(out_dir, "*.json")
+    lines: list[str] = []
+    code = run_librarian(
+        ctx.roam_dir,
+        out_dir=out_dir,
+        backend_factory=ctx.backend_factory,
+        days=int(spec.options.get("days", 2)),
+        limit=int(spec.options.get("topics_per_run", 5)),
+        max_passages=int(spec.options.get("passages", 8)),
+        min_score=float(spec.options.get("min_score", 8.0)),
+        use_model=spec.options.get("use_model", True) is not False,
+        prompts_dir=ctx.prompts_dir,
+        max_context_tokens=int(spec.options.get("max_context_tokens", 8_000)),
+        response_tokens=int(spec.options.get("response_tokens", 4_000)),
+        dry_run=ctx.dry_run,
+        model_label=ctx.model_label,
+        digest_dir=None if ctx.dry_run else ctx.state_dir,
+        today=ctx.now.date(),
+        out=lines.append,
+    )
+    if ctx.dry_run:
+        return JobResult(code == 0, lines[0] if lines else "dry run")
+    reports: list[ReviewItem] = []
+    for path in _new_files(out_dir, before, "*.json"):
+        if path.name == "briefed.json":
+            continue
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        org_path = path.with_suffix(".org")
+        for brief in data.get("briefs", []):
+            topic = brief.get("topic", {})
+            n = len(brief.get("passages", []))
+            if n == 0:
+                continue  # nothing older on it: not worth a queue item
+            extras = []
+            if brief.get("decisions"):
+                extras.append(f"{len(brief['decisions'])} decisions")
+            if brief.get("lessons"):
+                extras.append(f"{len(brief['lessons'])} lessons")
+            detail = ", ".join([f"{n} past notes", *extras])
+            reports.append(
+                ReviewItem(
+                    kind=KIND_REPORT,
+                    source=f"director.{spec.name}",
+                    title=f"Librarian: {topic.get('title', '?')} ({detail})",
+                    target=str(org_path),
+                    text=str(brief.get("org", ""))[:4000],
+                )
+            )
+    if code != 0:
+        msg = lines[-1] if lines else "librarian failed"
+        return JobResult(False, msg, reports)
+    first = lines[0] if lines else ""
+    if first.startswith(("No topics", "No new topics")):
+        return JobResult(True, first)
+    return JobResult(True, f"{len(reports)} topic brief(s) with back-references", reports)
+
+
 def _head(path: Path, chars: int = 4000) -> str:
     try:
         return path.read_text(encoding="utf-8")[:chars]
@@ -453,6 +537,7 @@ RUNNERS: dict[str, Callable[[JobSpec, JobContext], JobResult]] = {
     "note-review": run_note_review_job,
     "postmortem-due": run_postmortem_due_job,
     "postmortem-patterns": run_postmortem_patterns_job,
+    "librarian": run_librarian_job,
 }
 
 

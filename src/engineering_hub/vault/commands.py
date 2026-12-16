@@ -693,3 +693,205 @@ def run_links_accepted(roam_dir: Path, review_path: Path, *, out: Printer = prin
         + "."
     )
     return 0
+
+
+def run_librarian(
+    roam_dir: Path,
+    *,
+    out_dir: Path,
+    backend_factory: Callable[[], CompletionBackend] | None,
+    topics: list[str] | None = None,
+    since: str | None = None,
+    until: str | None = None,
+    days: int = 2,
+    limit: int = 5,
+    redo: bool = False,
+    max_passages: int = 8,
+    min_score: float = 8.0,
+    use_model: bool = True,
+    prompts_dir: Path | None = None,
+    max_context_tokens: int = 8_000,
+    response_tokens: int = 4_000,
+    dry_run: bool = False,
+    prompt_out: Path | None = None,
+    model_label: str = "",
+    digest_dir: Path | None = None,
+    today: date | None = None,
+    out: Printer = print,
+) -> int:
+    """Brief your newest journal topics with what the vault already holds.  Never edits notes.
+
+    Topics come from journal days in the window (default: the last *days* days
+    up to *today*), or from *topics* given on the command line.  One model call
+    per topic, each sized to *max_context_tokens*.  Writes one org file plus a
+    JSON sidecar to *out_dir*, and appends a short digest for the Journaler
+    under *digest_dir* when given.
+    """
+    from datetime import datetime, timedelta
+
+    from engineering_hub.vault.librarian import (
+        LibrarianRun,
+        Library,
+        TopicBrief,
+        adhoc_topic,
+        build_brief_context,
+        digest_path,
+        extract_topics,
+        heuristic_brief,
+        is_unchanged,
+        load_briefed,
+        load_librarian_prompt,
+        parse_brief_response,
+        render_brief_message,
+        render_digest,
+        save_briefed,
+        write_briefs,
+    )
+    from engineering_hub.vault.postmortem import parse_date
+
+    roam_dir = Path(roam_dir).expanduser()
+    if not roam_dir.is_dir():
+        out(f"Error: roam directory not found: {roam_dir}")
+        return 1
+    if max_context_tokens < 2_000:
+        out("Error: --max-context-tokens must be at least 2000")
+        return 1
+    today = today or date.today()
+    until_d = parse_date(until) if until else today
+    if since:
+        since_d = parse_date(since)
+    else:
+        since_d = until_d - timedelta(days=max(1, days) - 1) if until_d else None
+    if since_d is None or until_d is None:
+        out("Error: --since and --until must be YYYY-MM-DD dates")
+        return 1
+    if since_d > until_d:
+        out("Error: --since is after --until")
+        return 1
+
+    index = VaultIndex.build(roam_dir)
+    out_dir = Path(out_dir).expanduser()
+    briefed = {} if redo else load_briefed(out_dir)
+
+    run = LibrarianRun(
+        started_at=datetime.now(),
+        since=None if topics else since_d,
+        until=None if topics else until_d,
+        model_label=model_label if use_model else "",
+        max_context_tokens=max_context_tokens,
+    )
+    if topics:
+        todo = [adhoc_topic(t) for t in topics if t.strip()]
+        # A topic you typed is about today; leave the window's journals in.
+        exclude: set[str] = set()
+    else:
+        found = extract_topics(index, since=since_d, until=until_d)
+        run.topics_found = len(found)
+        fresh = [t for t in found if not is_unchanged(t, briefed)]
+        run.topics_skipped = len(found) - len(fresh)
+        todo = fresh[:limit] if limit > 0 else fresh
+        if not todo:
+            if not found:
+                out(f"No topics in journal days {since_d} to {until_d}.")
+            else:
+                out(
+                    f"No new topics: all {len(found)} were briefed already"
+                    " (use --redo to brief them again)."
+                )
+            return 0
+        # The window's own journal days are the present, not the past.
+        exclude = {
+            rel
+            for rel, note in index.notes.items()
+            if note.journal_date and since_d <= note.journal_date <= until_d
+        }
+        out(
+            f"{len(found)} topics in journal days {since_d} to {until_d}"
+            + (
+                f", {run.topics_skipped} unchanged since their last brief"
+                if run.topics_skipped
+                else ""
+            )
+            + f"; this run briefs {len(todo)}."
+        )
+
+    library = Library(index)
+    backend = None
+    if use_model and not dry_run:
+        if backend_factory is None:
+            out("Error: no LLM backend configured (or use --no-llm)")
+            return 1
+        backend = backend_factory()
+    system_prompt = load_librarian_prompt(prompts_dir)
+
+    briefs: list[TopicBrief] = []
+    org_path: Path | None = None
+    failed = False
+    for i, topic in enumerate(todo, 1):
+        hits = library.search(
+            topic,
+            exclude_paths=exclude | set(topic.source_paths),
+            before=None if topics else since_d,
+            limit=max_passages,
+            min_score=min_score,
+        )
+        ctx = build_brief_context(
+            topic, hits, max_tokens=max_context_tokens, system_prompt=system_prompt
+        )
+        out(
+            f"  [{i}/{len(todo)}] {topic.title}: {len(ctx.hits)} past passages, "
+            f"~{ctx.approx_tokens} tokens in" + (" (trimmed to fit)" if ctx.trimmed else "")
+        )
+        if dry_run:
+            if prompt_out is not None:
+                dest = Path(prompt_out).expanduser()
+                if len(todo) > 1:
+                    dest = dest.with_name(f"{dest.stem}-{i}{dest.suffix or '.txt'}")
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                dest.write_text(
+                    f"SYSTEM:\n{system_prompt}\n\nUSER:\n{render_brief_message(ctx)}\n",
+                    encoding="utf-8",
+                )
+                out(f"    Prompt written to {dest}")
+            continue
+        if backend is None or not ctx.hits:
+            brief = heuristic_brief(ctx)
+        else:
+            try:
+                raw = backend.complete(system_prompt, render_brief_message(ctx), response_tokens)
+            except Exception as exc:  # backend errors vary by provider
+                out(f"Error: model call failed on {topic.title!r}: {exc}")
+                failed = True
+                break
+            brief = parse_brief_response(raw, ctx)
+        briefs.append(brief)
+        status = "" if brief.parsed else " (model output not parseable; passages listed instead)"
+        out(
+            f"    {len(brief.references)} past notes, {len(brief.decisions)} decisions, "
+            f"{len(brief.lessons)} lessons{status}"
+        )
+        if not topics and brief.parsed:
+            briefed[topic.key] = {
+                "fingerprint": topic.fingerprint(),
+                "briefed": run.started_at.isoformat(timespec="seconds"),
+            }
+        # Rewrite after every topic so a long local run keeps what it has done.
+        org_path, _ = write_briefs(run, briefs, out_dir, vault_root=index.root)
+        if not topics:
+            save_briefed(out_dir, briefed)
+
+    if dry_run:
+        out("Dry run: no model called, nothing written.")
+        return 0
+    if org_path is not None:
+        if digest_dir is not None and briefs:
+            path = digest_path(digest_dir, run.started_at.date())
+            digest = render_digest(briefs, run.started_at)
+            if path.exists():
+                old = path.read_text(encoding="utf-8")
+                digest = old.rstrip() + "\n\n" + digest.split("\n", 2)[-1]
+                digest = digest[-6_000:]
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(digest, encoding="utf-8")
+        out(f"{len(briefs)} topic briefs written: {org_path}")
+    return 1 if failed else 0

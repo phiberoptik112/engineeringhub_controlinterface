@@ -308,6 +308,25 @@ Each call fits `--max-context-tokens` (default 8000) and leaves `--response-toke
 
 The review file goes to `outputs/link-suggestions/<timestamp>-links.org` with a JSON sidecar, is rewritten after every note so a long run keeps its progress, and has no `:ID:`. Each proposal is a checkbox with a paste-ready `[[id:...][Title]]`, the reason, and the line it belongs on. Notes without an `:ID:` are flagged, since org-roam only records links from nodes. `accepted` lists the ticked links grouped by note, skipping ones you've already pasted. Later runs skip notes an earlier run in the same folder covered (`--redo` to include them), so running it nightly works through the backlog. Edit the system prompt in `prompts/link-suggester.txt`.
 
+### 10. Librarian: Back-references for Today's Topics
+
+`vault librarian` reads your newest journal entries and, for each topic you wrote about, finds what your older notes already say: earlier journal days, project and reference notes, and post-mortems. It writes a short brief per topic. It never edits a note.
+
+```bash
+engineering-hub vault librarian                       # yesterday's and today's journal topics
+engineering-hub vault librarian --days 7 --limit 10
+engineering-hub vault librarian --since 2026-08-18 --until 2026-08-19 --redo
+engineering-hub vault librarian --topic "report template converter"   # any topic, no journal needed
+engineering-hub vault librarian --no-llm                # matched passages only, no model
+engineering-hub vault librarian --dry-run --prompt-out /tmp/librarian.txt
+```
+
+A topic is a heading you wrote in a journal day (`** LVT` under `* Today's Notes`); text written straight under `* Thoughts` or `* Today's Notes` is a topic for that day. Sections agents write (Morning Briefing, Daily Summary, Topic Map, Topic Hints, Overnight Agent Tasks, Journaler Cross-References and similar) are skipped, and the same heading on several days is one topic. Every note is cut into heading-sized passages and scored against the topic with BM25 on the topic's most distinctive words, plus extra weight when a passage names the topic's heading, belongs to a note the topic names by title or alias, or belongs to a note the topic already links to. Journal days inside the window are left out, since the point is the past. Passages that read as decisions ("decided", "going with") or lessons ("next time", "should have", or a post-mortem's What to improve and Next time sections) are flagged.
+
+The topic and up to `--passages` (default 8) passages go to the model in one call that fits `--max-context-tokens` (default 8000), leaving `--response-tokens` (default 4000) for the answer. The model returns a summary, which passages matter and why, decisions and lessons with exact quotes, up to three workflow suggestions, and up to two questions. Labels it invents are dropped and every quote is checked against the passage it cites. With `--no-llm` the passages are listed with their evidence and flagged lines.
+
+Briefs go to `outputs/librarian/librarian-<timestamp>.org` with a JSON sidecar, with `[[id:...]]` links to each passage's note or heading. Topics already briefed and unchanged are skipped (`outputs/librarian/briefed.json`; `--redo` to brief them again). A short digest goes to `.journaler/librarian/<date>.md` and the Journaler adds it to its chat context, so you can ask about what came up. The director runs it every morning (`librarian` job below) and queues one report per topic that found something. Edit the system prompt in `prompts/librarian.txt`.
+
 ## Project Structure
 
 ```text
@@ -387,12 +406,13 @@ Default jobs (override with `director.jobs`, see `config/config.example.yaml`):
 
 | Job | When | Output |
 |-----|------|--------|
+| `librarian` | daily 06:30 | `outputs/librarian/`, one queue report per new journal topic with back-references |
 | `vault-health` | daily 07:00 | `outputs/director/vault-health-DATE.{md,json}` and a snapshot |
 | `postmortem-due` | daily 08:00 | `outputs/director/postmortems-due-DATE.md` when something is due |
 | `note-review` | daily 02:00 | one note per run to `outputs/note-reviews/`, newest first, each note at most once in 30 days |
 | `postmortem-patterns` | weekly, Sunday 03:00 | `outputs/postmortem-reviews/` |
 
-A slot missed while the laptop sleeps runs on the next tick. Each job's output is queued as a report, so `director queue` is the one place to see what came in. `note-review` and `postmortem-patterns` need the LLM; they are skipped (and say so) when no backend is configured.
+A slot missed while the laptop sleeps runs on the next tick. Each job's output is queued as a report, so `director queue` is the one place to see what came in. `note-review`, `postmortem-patterns` and `librarian` need the LLM (`librarian` runs without it with `use_model: false`); they are skipped (and say so) when no backend is configured.
 
 What goes through the queue when `director.queue_journal_writes` is on (the default):
 

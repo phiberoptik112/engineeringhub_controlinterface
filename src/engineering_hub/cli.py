@@ -4112,10 +4112,52 @@ def cmd_vault(args: argparse.Namespace) -> int:
     if sub == "links":
         return _cmd_vault_links(args, settings, roam_dir, _out)
 
+    if sub == "librarian":
+        return _cmd_vault_librarian(args, settings, roam_dir, _out)
+
     console.print(
-        "[yellow]Usage:[/yellow] engineering-hub vault {health|review|postmortem|links}"
+        "[yellow]Usage:[/yellow] engineering-hub vault {health|review|postmortem|links|librarian}"
     )
     return 1
+
+
+def _cmd_vault_librarian(args: argparse.Namespace, settings, roam_dir: Path, _out) -> int:
+    """``vault librarian`` (writes briefs outside the vault, never edits notes)."""
+    from engineering_hub.vault.commands import run_librarian
+
+    use_model = not args.no_llm
+    backend_factory = None
+    if use_model and not args.dry_run:
+        if err := _validate_llm_settings(settings):
+            return err
+        from engineering_hub.agents.backends import create_backend
+
+        def backend_factory():
+            return create_backend(settings)
+
+    out_dir = Path(args.out_dir).expanduser() if args.out_dir else settings.output_dir / "librarian"
+    return run_librarian(
+        roam_dir,
+        out_dir=out_dir,
+        backend_factory=backend_factory,
+        topics=args.topic,
+        since=args.since,
+        until=args.until,
+        days=args.days,
+        limit=args.limit,
+        redo=args.redo,
+        max_passages=args.passages,
+        min_score=args.min_score,
+        use_model=use_model,
+        prompts_dir=settings.prompts_dir,
+        max_context_tokens=args.max_context_tokens,
+        response_tokens=args.response_tokens,
+        dry_run=args.dry_run,
+        prompt_out=Path(args.prompt_out) if args.prompt_out else None,
+        model_label=settings.llm_provider,
+        digest_dir=None if args.no_digest or args.topic else settings.journaler_state_dir,
+        out=_out,
+    )
 
 
 def _cmd_vault_links(args: argparse.Namespace, settings, roam_dir: Path, _out) -> int:
@@ -5139,6 +5181,71 @@ def main() -> int:
     links_accepted.add_argument("review_file", help="A link-suggestions .org file")
     links_accepted.add_argument(
         "--roam-dir", default=None, help="Org-roam root (default: parent of org_journal_dir)"
+    )
+
+    vault_lib = vault_sub.add_parser(
+        "librarian",
+        help="Brief your newest journal topics with back-references from older notes (never edits notes)",
+    )
+    vault_lib.add_argument(
+        "--topic",
+        action="append",
+        help="Brief this topic instead of reading the journal (repeatable)",
+    )
+    vault_lib.add_argument(
+        "--days", type=int, default=2, help="Journal days to read, ending today (default 2)"
+    )
+    vault_lib.add_argument("--since", default=None, help="First journal day, YYYY-MM-DD (overrides --days)")
+    vault_lib.add_argument("--until", default=None, help="Last journal day, YYYY-MM-DD (default today)")
+    vault_lib.add_argument(
+        "--limit", type=int, default=5, help="Topics per run, newest first (default 5; 0 = all)"
+    )
+    vault_lib.add_argument(
+        "--redo", action="store_true", help="Brief topics again even if unchanged since their last brief"
+    )
+    vault_lib.add_argument(
+        "--passages", type=int, default=8, help="Most past passages per topic (default 8)"
+    )
+    vault_lib.add_argument(
+        "--min-score",
+        type=float,
+        default=8.0,
+        help="Lowest match score kept (default 8; lower finds more, weaker matches)",
+    )
+    vault_lib.add_argument(
+        "--no-llm", action="store_true", help="Skip the model; list matched passages and flagged lines"
+    )
+    vault_lib.add_argument(
+        "--max-context-tokens", type=int, default=8_000, help="Input budget per model call (default 8000)"
+    )
+    vault_lib.add_argument(
+        "--response-tokens",
+        type=int,
+        default=4_000,
+        help="Max tokens for each answer (default 4000, room for thinking models)",
+    )
+    vault_lib.add_argument(
+        "--dry-run", action="store_true", help="Show topics, matches and context sizes; no model call"
+    )
+    vault_lib.add_argument(
+        "--prompt-out", default=None, help="With --dry-run, write each prompt to this file"
+    )
+    vault_lib.add_argument(
+        "--out-dir", default=None, help="Where briefs go (default: outputs/librarian)"
+    )
+    vault_lib.add_argument(
+        "--no-digest",
+        action="store_true",
+        help="Don't add today's digest to the Journaler's chat context",
+    )
+    vault_lib.add_argument(
+        "--roam-dir", default=None, help="Org-roam root (default: parent of org_journal_dir)"
+    )
+    vault_lib.add_argument(
+        "--llm-provider",
+        dest="llm_provider_override",
+        choices=["anthropic", "mlx", "ollama"],
+        help="Override llm_provider from config",
     )
 
     # memory command

@@ -209,6 +209,8 @@ director:
   tick_minutes: 5         # loop interval for `director start`
   # Omit `jobs` to use the defaults shown here.
   # jobs:
+  #   - {name: librarian, job: librarian, every: daily, at: "06:30", days: 2, topics_per_run: 5,
+  #      passages: 8, max_context_tokens: 8000}   # add use_model: false for keyword matches only
   #   - {name: vault-health, job: vault-health, every: daily, at: "07:00"}
   #   - {name: postmortem-due, job: postmortem-due, every: daily, at: "08:00"}
   #   - {name: note-review, job: note-review, every: daily, at: "02:00", notes_per_run: 1,
