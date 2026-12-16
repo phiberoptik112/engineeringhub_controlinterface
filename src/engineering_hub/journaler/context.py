@@ -984,6 +984,21 @@ class JournalContext:
             return ""
         return body[:1200] + ("..." if len(body) > 1200 else "")
 
+    def _load_librarian_digest(self, max_chars: int = 1500) -> str:
+        """Read today's librarian digest (back-references for today's topics), if any."""
+        path = self.state_dir / "librarian" / f"{date.today().isoformat()}.md"
+        if not path.is_file():
+            return ""
+        try:
+            text = path.read_text(encoding="utf-8", errors="replace").strip()
+        except OSError:
+            return ""
+        lines = [ln for ln in text.splitlines() if not ln.startswith("# Librarian")]
+        body = "\n".join(lines).strip()
+        if not body:
+            return ""
+        return body[:max_chars] + ("..." if len(body) > max_chars else "")
+
     def get_current_context(self) -> str:
         """Format the cached snapshot as a markdown context block
         suitable for injection into the model's system prompt.
@@ -1005,6 +1020,17 @@ class JournalContext:
             )
             lines.append("")
             lines.append(topic_hints)
+            lines.append("")
+
+        librarian = self._load_librarian_digest()
+        if librarian:
+            lines.append("### From the librarian (auto)")
+            lines.append(
+                "_What older notes say about today's journal topics. Bring these up "
+                "when the topic comes up; the full briefs are in the director queue._"
+            )
+            lines.append("")
+            lines.append(librarian)
             lines.append("")
 
         if s.pending_tasks:

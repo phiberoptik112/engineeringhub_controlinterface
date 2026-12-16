@@ -285,6 +285,48 @@ Both LLM commands fit `--max-context-tokens` (default 12000) and leave `--respon
 
 To make it a habit, run `due` from cron or launchd after work, for example `0 18 * * * engineering-hub vault postmortem due || osascript -e 'display notification "A post-mortem is due" with title "Engineering Hub"'`.
 
+### 9. Link Suggestions for Unlinked Notes
+
+`vault links suggest` proposes org-roam links for notes that have none, and writes them to a review file you tick. It never edits a note.
+
+```bash
+# The 10 newest unlinked journal notes (default), one model call each
+engineering-hub vault links suggest
+engineering-hub vault links suggest --since 2026-08-01 --limit 20
+engineering-hub vault links suggest --kind project --kind root   # or --kind all
+engineering-hub vault links suggest --note 2026-11-06            # one note, linked or not
+engineering-hub vault links suggest --no-llm                     # keyword candidates only, no model
+engineering-hub vault links suggest --dry-run --prompt-out /tmp/links.txt
+
+# After ticking checkboxes in the review file
+engineering-hub vault links accepted outputs/link-suggestions/20261216-181128-links.org
+```
+
+Each note goes through two steps. First, with no model, every note that has an `:ID:` (projects, references and other non-journal notes; add `--journal-targets` to allow journals) is scored against it: exact title or alias mentions, words from the target's title, shared filetags, the target's rarer tags used as words (a journal heading `LVT` for notes tagged `:lvt:`), and TF-IDF word overlap. Notes already linked in either direction are skipped. The top `--candidates` (default 12) go to the model with the note text, and the model picks at most `--max-links` (default 5), each with the phrase where the link belongs and a one-sentence reason. Anything it names that isn't a candidate is dropped, and each phrase is checked against the note.
+
+Each call fits `--max-context-tokens` (default 8000) and leaves `--response-tokens` (default 4000) for the answer. A long note is cut to its headings and the lines most related to the candidates. On the vault as of December 2026 the largest call is about 7,900 tokens and the median under 900.
+
+The review file goes to `outputs/link-suggestions/<timestamp>-links.org` with a JSON sidecar, is rewritten after every note so a long run keeps its progress, and has no `:ID:`. Each proposal is a checkbox with a paste-ready `[[id:...][Title]]`, the reason, and the line it belongs on. Notes without an `:ID:` are flagged, since org-roam only records links from nodes. `accepted` lists the ticked links grouped by note, skipping ones you've already pasted. Later runs skip notes an earlier run in the same folder covered (`--redo` to include them), so running it nightly works through the backlog. Edit the system prompt in `prompts/link-suggester.txt`.
+
+### 10. Librarian: Back-references for Today's Topics
+
+`vault librarian` reads your newest journal entries and, for each topic you wrote about, finds what your older notes already say: earlier journal days, project and reference notes, and post-mortems. It writes a short brief per topic. It never edits a note.
+
+```bash
+engineering-hub vault librarian                       # yesterday's and today's journal topics
+engineering-hub vault librarian --days 7 --limit 10
+engineering-hub vault librarian --since 2026-08-18 --until 2026-08-19 --redo
+engineering-hub vault librarian --topic "report template converter"   # any topic, no journal needed
+engineering-hub vault librarian --no-llm                # matched passages only, no model
+engineering-hub vault librarian --dry-run --prompt-out /tmp/librarian.txt
+```
+
+A topic is a heading you wrote in a journal day (`** LVT` under `* Today's Notes`); text written straight under `* Thoughts` or `* Today's Notes` is a topic for that day. Sections agents write (Morning Briefing, Daily Summary, Topic Map, Topic Hints, Overnight Agent Tasks, Journaler Cross-References and similar) are skipped, and the same heading on several days is one topic. Every note is cut into heading-sized passages and scored against the topic with BM25 on the topic's most distinctive words, plus extra weight when a passage names the topic's heading, belongs to a note the topic names by title or alias, or belongs to a note the topic already links to. Journal days inside the window are left out, since the point is the past. Passages that read as decisions ("decided", "going with") or lessons ("next time", "should have", or a post-mortem's What to improve and Next time sections) are flagged.
+
+The topic and up to `--passages` (default 8) passages go to the model in one call that fits `--max-context-tokens` (default 8000), leaving `--response-tokens` (default 4000) for the answer. The model returns a summary, which passages matter and why, decisions and lessons with exact quotes, up to three workflow suggestions, and up to two questions. Labels it invents are dropped and every quote is checked against the passage it cites. With `--no-llm` the passages are listed with their evidence and flagged lines.
+
+Briefs go to `outputs/librarian/librarian-<timestamp>.org` with a JSON sidecar, with `[[id:...]]` links to each passage's note or heading. Topics already briefed and unchanged are skipped (`outputs/librarian/briefed.json`; `--redo` to brief them again). A short digest goes to `.journaler/librarian/<date>.md` and the Journaler adds it to its chat context, so you can ask about what came up. The director runs it every morning (`librarian` job below) and queues one report per topic that found something. Edit the system prompt in `prompts/librarian.txt`.
+
 ## Project Structure
 
 ```text
@@ -301,6 +343,7 @@ engineeringhub_controlinterface/
 │   │   └── resource_limits.py  # Per-container CPU/memory/timeout limits
 │   ├── context/         # Context building, formatting, and DataGatherer for agents
 │   ├── core/            # Data models, exceptions, constants
+│   ├── director/        # Job schedule and review queue for journal writes
 │   ├── django/          # Django REST API client and cache
 │   ├── journaler/       # Journaler ambient listener daemon
 │   │   ├── daemon.py        # Main loop, scheduler, signal handling, EOD clear
@@ -340,6 +383,46 @@ engineeringhub_controlinterface/
 ├── docker-compose.yml   # Ollama service + shared Docker network
 └── tests/
 ```
+
+## Director: Schedule and Review Queue
+
+The director runs the vault jobs on a schedule and holds agent writes to your journal in a review queue until you accept them. It never edits a note you wrote: accepted writes only append to, or replace, a section the agent owns in today's journal.
+
+```bash
+engineering-hub director status                 # jobs, last and next run, queue counts
+engineering-hub director run                    # run whatever is due now (cron/launchd)
+engineering-hub director run --job vault-health --dry-run
+engineering-hub director start                  # loop every director.tick_minutes
+
+engineering-hub director queue                  # pending writes first, then reports
+engineering-hub director show 3f2a              # full text of one item (any unique id prefix)
+engineering-hub director accept 3f2a 91c0       # apply writes, mark reports read
+engineering-hub director accept --reports       # clear all reports
+engineering-hub director reject 3f2a --reason "not useful"
+engineering-hub director queue --history        # what was accepted, rejected or superseded
+```
+
+Default jobs (override with `director.jobs`, see `config/config.example.yaml`):
+
+| Job | When | Output |
+|-----|------|--------|
+| `librarian` | daily 06:30 | `outputs/librarian/`, one queue report per new journal topic with back-references |
+| `vault-health` | daily 07:00 | `outputs/director/vault-health-DATE.{md,json}` and a snapshot |
+| `postmortem-due` | daily 08:00 | `outputs/director/postmortems-due-DATE.md` when something is due |
+| `note-review` | daily 02:00 | one note per run to `outputs/note-reviews/`, newest first, each note at most once in 30 days |
+| `postmortem-patterns` | weekly, Sunday 03:00 | `outputs/postmortem-reviews/` |
+
+A slot missed while the laptop sleeps runs on the next tick. Each job's output is queued as a report, so `director queue` is the one place to see what came in. `note-review`, `postmortem-patterns` and `librarian` need the LLM (`librarian` runs without it with `use_model: false`); they are skipped (and say so) when no backend is configured.
+
+What goes through the queue when `director.queue_journal_writes` is on (the default):
+
+- Journaler morning briefings and `Cross-references` links
+- Task-Integrator questions and task proposals (ticked tasks you already approved are written straight away)
+- Orchestrator agent messages under `Engineering Hub Messages`
+
+Task status checkbox changes are not queued. A write is applied only when today's journal hasn't changed for `director.quiet_seconds` (default 120) and Emacs has no `.#file` lock or `#file#` autosave for it; the file is re-checked just before the replace, so an edit you make in between wins and the item stays pending. Doom Emacs turns lock files off, so keep the quiet window if you edit the journal for long stretches. Set `director.queue_journal_writes: false` to go back to direct writes.
+
+To run it unattended, add `*/15 * * * * engineering-hub director run` to cron, or a launchd agent with `StartInterval` 900. Use `ollama` as the provider for scheduled LLM jobs if the Journaler daemon already holds an MLX model, since each `director run` loads its own.
 
 ## Journaler: Ambient Listener
 
@@ -1590,7 +1673,9 @@ The Journaler writes to `<workspace_dir>/.journaler/`:
 ├── daily_summaries/     # End-of-day conversation summaries (YYYY-MM-DD.md)
 ├── background_queue/    # Daily JSON task queues extracted from briefings (YYYY-MM-DD.json)
 ├── agent_work_status/   # Daily background agent work status (YYYY-MM-DD.md)
-└── outputs/background/  # Background agent output files (YYYY-MM-DD/{task_id}.md)
+├── outputs/background/  # Background agent output files (YYYY-MM-DD/{task_id}.md)
+├── review_queue/        # Director queue: pending/ and done/ items (one JSON each)
+└── director/state.json  # Director job last-run times and reviewed notes
 ```
 
 `conversation.jsonl` is append-only and serves as the permanent audit trail. Archived and compressed turns are written here even after the in-memory history is cleared, so any day's conversation can be reconstructed from the log. Use **`engineering-hub journaler export`** to turn this file into org-mode: by default a deterministic **raw** transcript (headings plus `#+begin_src text` blocks per turn) on **stdout**; with **`--summarize`**, a single model pass adds **`* Summary`** and **`* Open TODOs`** (`- [ ]` items). In **`journaler chat`**, bare **`/export`** (no `-o` / `--note` / `--find-title` / `--new-node`) writes a new roam node under **`conversation_exports/`** instead of printing into the session. Target an existing file with **`--note`** or **`--find-title`** (substring match on `#+title:` under `org_journal_dir`'s parent), or **`--new-node`** to create a new org-roam node under that roam directory. Override the transcript path with **`--jsonl`**. See **`engineering-hub journaler export --help`** for all flags.
