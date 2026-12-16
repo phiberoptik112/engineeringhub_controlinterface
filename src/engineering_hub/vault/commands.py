@@ -460,3 +460,236 @@ def run_postmortem_patterns(
     )
     out(f"  Report: {org_path}")
     return 0
+
+
+# --------------------------------------------------------------------------- link suggestions
+
+
+def run_link_suggest(
+    roam_dir: Path,
+    *,
+    out_dir: Path,
+    backend_factory: Callable[[], CompletionBackend] | None,
+    note_queries: list[str] | None = None,
+    kinds: list[str] | None = None,
+    since: str | None = None,
+    until: str | None = None,
+    limit: int = 10,
+    include_linked: bool = False,
+    redo: bool = False,
+    include_journal_targets: bool = False,
+    n_candidates: int = 12,
+    max_links: int = 5,
+    min_words: int = 15,
+    use_model: bool = True,
+    prompts_dir: Path | None = None,
+    max_context_tokens: int = 8_000,
+    response_tokens: int = 4_000,
+    dry_run: bool = False,
+    prompt_out: Path | None = None,
+    model_label: str = "",
+    out: Printer = print,
+) -> int:
+    """Propose links for unlinked notes and write one review file.  Never edits notes.
+
+    One model call per note, each sized to *max_context_tokens*.  With
+    ``use_model=False`` the keyword candidates are proposed directly.
+    """
+    from datetime import datetime
+
+    from engineering_hub.vault.links import (
+        LinkRun,
+        NoteLinkResult,
+        TermStats,
+        build_link_context,
+        heuristic_result,
+        load_link_prompt,
+        parse_link_response,
+        previously_suggested,
+        render_link_message,
+        select_notes,
+        write_link_review,
+    )
+    from engineering_hub.vault.postmortem import parse_date
+
+    roam_dir = Path(roam_dir).expanduser()
+    if not roam_dir.is_dir():
+        out(f"Error: roam directory not found: {roam_dir}")
+        return 1
+    since_d = parse_date(since) if since else None
+    until_d = parse_date(until) if until else None
+    if (since and since_d is None) or (until and until_d is None):
+        out("Error: --since and --until must be YYYY-MM-DD dates")
+        return 1
+    if max_context_tokens < 2_000:
+        out("Error: --max-context-tokens must be at least 2000")
+        return 1
+
+    index = VaultIndex.build(roam_dir)
+    stats = TermStats(index)
+    out_dir = Path(out_dir).expanduser()
+
+    if note_queries:
+        notes = []
+        for q in note_queries:
+            note = index.find(q)
+            if note is None:
+                out(f"Error: no note matches {q!r} (try a path, ID, title or alias)")
+                return 1
+            notes.append(note)
+        available = len(notes)
+    else:
+        skip = set() if redo else previously_suggested(out_dir)
+        common = dict(
+            kinds=kinds,
+            since=since_d,
+            until=until_d,
+            include_linked=include_linked,
+            min_words=min_words,
+            skip_paths=skip,
+        )
+        everything = select_notes(index, limit=0, **common)
+        available = len(everything)
+        notes = everything[:limit] if limit > 0 else everything
+        if not notes:
+            what = "notes" if include_linked else "unlinked notes"
+            extra = " not covered by an earlier run (use --redo to include them)" if skip else ""
+            out(f"No {what} with at least {min_words} words found{extra}.")
+            return 0
+        scope = "notes" if include_linked else "unlinked notes"
+        kinds_label = ", ".join(kinds) if kinds else "all kinds"
+        out(
+            f"{available} {scope} ({kinds_label}) to go"
+            + (f", {len(skip)} covered by earlier runs" if skip else "")
+            + f"; this run takes the newest {len(notes)}."
+        )
+
+    backend = None
+    if use_model and not dry_run:
+        if backend_factory is None:
+            out("Error: no LLM backend configured (or use --no-llm)")
+            return 1
+        backend = backend_factory()
+    system_prompt = load_link_prompt(prompts_dir)
+
+    run = LinkRun(
+        model_label=model_label if use_model else "",
+        max_context_tokens=max_context_tokens,
+        candidates_per_note=n_candidates,
+        max_links=max_links,
+        started_at=datetime.now(),
+        notes_selected=len(notes),
+    )
+    results: list[NoteLinkResult] = []
+    note_lines: dict[str, list[str]] = {}
+    org_path: Path | None = None
+    failed = False
+    for i, note in enumerate(notes, 1):
+        ctx = build_link_context(
+            index,
+            stats,
+            note,
+            n_candidates=n_candidates,
+            max_links=max_links,
+            max_tokens=max_context_tokens,
+            include_journals=include_journal_targets,
+        )
+        out(
+            f"  [{i}/{len(notes)}] {note.path}: {len(ctx.candidates)} candidates, "
+            f"~{ctx.approx_tokens} tokens in" + (" (long note, excerpted)" if ctx.excerpted else "")
+        )
+        if dry_run:
+            if prompt_out is not None and ctx.candidates:
+                dest = Path(prompt_out).expanduser()
+                if len(notes) > 1:
+                    dest = dest.with_name(f"{dest.stem}-{i}{dest.suffix or '.txt'}")
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                dest.write_text(
+                    f"SYSTEM:\n{system_prompt}\n\nUSER:\n{render_link_message(ctx)}\n",
+                    encoding="utf-8",
+                )
+                out(f"    Prompt written to {dest}")
+            continue
+        if not ctx.candidates or backend is None:
+            result = heuristic_result(ctx)
+        else:
+            try:
+                raw = backend.complete(
+                    system_prompt, render_link_message(ctx), response_tokens
+                )
+            except Exception as exc:  # backend errors vary by provider
+                out(f"Error: model call failed on {note.path}: {exc}")
+                failed = True
+                break
+            result = parse_link_response(raw, ctx, note)
+        results.append(result)
+        note_lines[note.path] = note.lines
+        status = "" if result.parsed else " (model output not parseable; raw text kept)"
+        out(f"    {len(result.suggestions)} links proposed{status}")
+        # Rewrite after every note so a long local run keeps what it has done.
+        org_path, _ = write_link_review(run, results, out_dir, note_lines=note_lines)
+
+    if dry_run:
+        out("Dry run: no model called, nothing written.")
+        return 0
+    if org_path is not None:
+        total = sum(len(r.suggestions) for r in results)
+        out(f"{total} links proposed for {len(results)} notes. Review: {org_path}")
+        out(f"Tick the ones you want, then run: engineering-hub vault links accepted {org_path}")
+    return 1 if failed else 0
+
+
+def run_links_accepted(roam_dir: Path, review_path: Path, *, out: Printer = print) -> int:
+    """Print the ticked links in a review file, grouped by note, ready to paste."""
+    from engineering_hub.vault.links import read_accepted
+
+    roam_dir = Path(roam_dir).expanduser()
+    review_path = Path(review_path).expanduser()
+    if not review_path.is_file():
+        out(f"Error: review file not found: {review_path}")
+        return 1
+    if not roam_dir.is_dir():
+        out(f"Error: roam directory not found: {roam_dir}")
+        return 1
+    accepted = read_accepted(review_path)
+    if not accepted:
+        out("No links ticked yet. Tick a checkbox (C-c C-c), save the file and run this again.")
+        return 0
+    index = VaultIndex.build(roam_dir)
+    by_note: dict[str, list] = {}
+    for a in accepted:
+        by_note.setdefault(a.note_path, []).append(a)
+    to_paste = done = missing = 0
+    for note_path, links in by_note.items():
+        note = index.notes.get(note_path)
+        if note is None:
+            out(f"{note_path}: note not found in the vault any more; skipped")
+            missing += len(links)
+            continue
+        lines: list[str] = []
+        already: list[str] = []
+        for a in links:
+            owner = index.ids.get(a.target_id)
+            if owner is None:
+                lines.append(f"  (ID {a.target_id} no longer in the vault: {a.label})")
+                missing += 1
+                continue
+            target = index.notes[owner[0]]
+            if target.path in index.out_links.get(note_path, ()):
+                already.append(target.display_title)
+                done += 1
+                continue
+            lines.append(f"  [[id:{a.target_id}][{target.display_title}]]")
+            to_paste += 1
+        out(f"{note_path}")
+        for line in lines:
+            out(line)
+        if already:
+            out(f"  (already linked: {', '.join(already)})")
+    out(
+        f"{to_paste} links to paste into {len(by_note)} notes"
+        + (f", {done} already in place" if done else "")
+        + (f", {missing} no longer resolvable" if missing else "")
+        + "."
+    )
+    return 0

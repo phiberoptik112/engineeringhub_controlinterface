@@ -4086,7 +4086,64 @@ def cmd_vault(args: argparse.Namespace) -> int:
     if sub == "postmortem":
         return _cmd_vault_postmortem(args, settings, roam_dir, _out)
 
-    console.print("[yellow]Usage:[/yellow] engineering-hub vault {health|review|postmortem}")
+    if sub == "links":
+        return _cmd_vault_links(args, settings, roam_dir, _out)
+
+    console.print(
+        "[yellow]Usage:[/yellow] engineering-hub vault {health|review|postmortem|links}"
+    )
+    return 1
+
+
+def _cmd_vault_links(args: argparse.Namespace, settings, roam_dir: Path, _out) -> int:
+    """``vault links suggest|accepted`` (writes review files only, never edits notes)."""
+    from engineering_hub.vault.commands import run_link_suggest, run_links_accepted
+
+    links_sub = getattr(args, "links_command", None)
+    if links_sub == "accepted":
+        return run_links_accepted(roam_dir, Path(args.review_file), out=_out)
+    if links_sub == "suggest":
+        use_model = not args.no_llm
+        backend_factory = None
+        if use_model and not args.dry_run:
+            if err := _validate_llm_settings(settings):
+                return err
+            from engineering_hub.agents.backends import create_backend
+
+            def backend_factory():
+                return create_backend(settings)
+
+        out_dir = (
+            Path(args.out_dir).expanduser()
+            if args.out_dir
+            else settings.output_dir / "link-suggestions"
+        )
+        kinds = args.kind or ["journal"]
+        return run_link_suggest(
+            roam_dir,
+            out_dir=out_dir,
+            backend_factory=backend_factory,
+            note_queries=args.note,
+            kinds=None if "all" in kinds else kinds,
+            since=args.since,
+            until=args.until,
+            limit=args.limit,
+            include_linked=args.include_linked,
+            redo=args.redo,
+            include_journal_targets=args.journal_targets,
+            n_candidates=args.candidates,
+            max_links=args.max_links,
+            min_words=args.min_words,
+            use_model=use_model,
+            prompts_dir=settings.prompts_dir,
+            max_context_tokens=args.max_context_tokens,
+            response_tokens=args.response_tokens,
+            dry_run=args.dry_run,
+            prompt_out=Path(args.prompt_out) if args.prompt_out else None,
+            model_label=settings.llm_provider,
+            out=_out,
+        )
+    console.print("[yellow]Usage:[/yellow] engineering-hub vault links {suggest|accepted}")
     return 1
 
 
@@ -4732,7 +4789,7 @@ def main() -> int:
     # vault command
     vault_parser = subparsers.add_parser(
         "vault",
-        help="Org-roam vault health and on-demand LLM note review (never edits notes)",
+        help="Org-roam vault health, note review, post-mortems and link suggestions (never edits notes)",
     )
     vault_sub = vault_parser.add_subparsers(dest="vault_command")
 
@@ -4889,6 +4946,94 @@ def main() -> int:
         "--limit", type=int, default=12, help="Most recent events to include (default 12)"
     )
     _pm_common(pm_pat, llm=True)
+
+    vault_links = vault_sub.add_parser(
+        "links",
+        help="Propose org-roam links for unlinked notes into a review file (never edits notes)",
+    )
+    links_sub = vault_links.add_subparsers(dest="links_command")
+    links_suggest = links_sub.add_parser(
+        "suggest",
+        help="Find candidate notes by keywords, let the LLM pick, write a review file",
+    )
+    links_suggest.add_argument(
+        "--note", action="append", help="Only this note (path, ID, title; repeatable)"
+    )
+    links_suggest.add_argument(
+        "--kind",
+        action="append",
+        choices=["journal", "project", "reference", "root", "other", "all"],
+        help="Which notes to suggest links for (repeatable; default journal)",
+    )
+    links_suggest.add_argument("--since", default=None, help="Only notes dated on or after YYYY-MM-DD")
+    links_suggest.add_argument("--until", default=None, help="Only notes dated on or before YYYY-MM-DD")
+    links_suggest.add_argument(
+        "--limit", type=int, default=10, help="Notes per run, newest first (default 10; 0 = all)"
+    )
+    links_suggest.add_argument(
+        "--include-linked",
+        action="store_true",
+        help="Also notes that already have links (default: only notes with none)",
+    )
+    links_suggest.add_argument(
+        "--redo", action="store_true", help="Include notes that an earlier run already covered"
+    )
+    links_suggest.add_argument(
+        "--journal-targets",
+        action="store_true",
+        help="Allow links to journal notes too (default: project, reference and other notes)",
+    )
+    links_suggest.add_argument(
+        "--candidates", type=int, default=12, help="Candidates per note sent to the model (default 12)"
+    )
+    links_suggest.add_argument(
+        "--max-links", type=int, default=5, help="Most links proposed per note (default 5)"
+    )
+    links_suggest.add_argument(
+        "--min-words", type=int, default=15, help="Skip notes shorter than this (default 15)"
+    )
+    links_suggest.add_argument(
+        "--no-llm",
+        action="store_true",
+        help="Skip the model; propose the strongest keyword candidates",
+    )
+    links_suggest.add_argument(
+        "--max-context-tokens",
+        type=int,
+        default=8_000,
+        help="Input budget per model call (default 8000)",
+    )
+    links_suggest.add_argument(
+        "--response-tokens",
+        type=int,
+        default=4_000,
+        help="Max tokens for each answer (default 4000, room for thinking models)",
+    )
+    links_suggest.add_argument(
+        "--dry-run", action="store_true", help="Show candidates and context sizes; no model call"
+    )
+    links_suggest.add_argument(
+        "--prompt-out", default=None, help="With --dry-run, write each prompt to this file"
+    )
+    links_suggest.add_argument(
+        "--out-dir", default=None, help="Where review files go (default: outputs/link-suggestions)"
+    )
+    links_suggest.add_argument(
+        "--roam-dir", default=None, help="Org-roam root (default: parent of org_journal_dir)"
+    )
+    links_suggest.add_argument(
+        "--llm-provider",
+        dest="llm_provider_override",
+        choices=["anthropic", "mlx", "ollama"],
+        help="Override llm_provider from config",
+    )
+    links_accepted = links_sub.add_parser(
+        "accepted", help="Print the links you ticked in a review file, grouped by note"
+    )
+    links_accepted.add_argument("review_file", help="A link-suggestions .org file")
+    links_accepted.add_argument(
+        "--roam-dir", default=None, help="Org-roam root (default: parent of org_journal_dir)"
+    )
 
     # memory command
     memory_parser = subparsers.add_parser("memory", help="Inspect the local memory database")

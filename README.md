@@ -285,6 +285,29 @@ Both LLM commands fit `--max-context-tokens` (default 12000) and leave `--respon
 
 To make it a habit, run `due` from cron or launchd after work, for example `0 18 * * * engineering-hub vault postmortem due || osascript -e 'display notification "A post-mortem is due" with title "Engineering Hub"'`.
 
+### 9. Link Suggestions for Unlinked Notes
+
+`vault links suggest` proposes org-roam links for notes that have none, and writes them to a review file you tick. It never edits a note.
+
+```bash
+# The 10 newest unlinked journal notes (default), one model call each
+engineering-hub vault links suggest
+engineering-hub vault links suggest --since 2026-08-01 --limit 20
+engineering-hub vault links suggest --kind project --kind root   # or --kind all
+engineering-hub vault links suggest --note 2026-11-06            # one note, linked or not
+engineering-hub vault links suggest --no-llm                     # keyword candidates only, no model
+engineering-hub vault links suggest --dry-run --prompt-out /tmp/links.txt
+
+# After ticking checkboxes in the review file
+engineering-hub vault links accepted outputs/link-suggestions/20261216-181128-links.org
+```
+
+Each note goes through two steps. First, with no model, every note that has an `:ID:` (projects, references and other non-journal notes; add `--journal-targets` to allow journals) is scored against it: exact title or alias mentions, words from the target's title, shared filetags, the target's rarer tags used as words (a journal heading `LVT` for notes tagged `:lvt:`), and TF-IDF word overlap. Notes already linked in either direction are skipped. The top `--candidates` (default 12) go to the model with the note text, and the model picks at most `--max-links` (default 5), each with the phrase where the link belongs and a one-sentence reason. Anything it names that isn't a candidate is dropped, and each phrase is checked against the note.
+
+Each call fits `--max-context-tokens` (default 8000) and leaves `--response-tokens` (default 4000) for the answer. A long note is cut to its headings and the lines most related to the candidates. On the vault as of December 2026 the largest call is about 7,900 tokens and the median under 900.
+
+The review file goes to `outputs/link-suggestions/<timestamp>-links.org` with a JSON sidecar, is rewritten after every note so a long run keeps its progress, and has no `:ID:`. Each proposal is a checkbox with a paste-ready `[[id:...][Title]]`, the reason, and the line it belongs on. Notes without an `:ID:` are flagged, since org-roam only records links from nodes. `accepted` lists the ticked links grouped by note, skipping ones you've already pasted. Later runs skip notes an earlier run in the same folder covered (`--redo` to include them), so running it nightly works through the backlog. Edit the system prompt in `prompts/link-suggester.txt`.
+
 ## Project Structure
 
 ```text
