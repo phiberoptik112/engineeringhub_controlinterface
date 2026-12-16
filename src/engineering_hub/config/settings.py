@@ -782,6 +782,22 @@ class Settings(BaseSettings):
         "postmortem-due, note-review, postmortem-patterns)",
     )
 
+    # ── Named model profiles (per-job model choice) ────────────────
+    llm_profiles: dict[str, dict[str, Any]] = Field(
+        default_factory=dict,
+        description="Named model profiles (provider, model, think, budgets, cloud, "
+        "fallback, prices, monthly cap). Director jobs, vault commands and /agent "
+        "pick one by name; empty = everything uses llm_provider as before.",
+    )
+    llm_private_tags: list[str] = Field(
+        default_factory=lambda: ["private"],
+        description="Notes with any of these filetags are never sent to a cloud profile",
+    )
+    llm_private_dirs: list[str] = Field(
+        default_factory=list,
+        description="Vault folders (relative to the roam dir) never sent to a cloud profile",
+    )
+
     # ── Per-agent model routing ─────────────────────────────────────
     agents_reasoning_model: str = Field(
         default="",
@@ -1583,6 +1599,17 @@ class Settings(BaseSettings):
                 flat_config["zettelkasten_link_similarity_threshold"] = zettel[
                     "link_similarity_threshold"
                 ]
+
+        if isinstance(config.get("llm_profiles"), dict):
+            flat_config["llm_profiles"] = {
+                str(k): dict(v or {}) for k, v in config["llm_profiles"].items()
+            }
+        if isinstance(config.get("llm_privacy"), dict):
+            priv = config["llm_privacy"]
+            if priv.get("private_tags") is not None:
+                flat_config["llm_private_tags"] = [str(t) for t in priv["private_tags"] or []]
+            if priv.get("private_dirs") is not None:
+                flat_config["llm_private_dirs"] = [str(d) for d in priv["private_dirs"] or []]
 
         if isinstance(config.get("director"), dict):
             director = config["director"]

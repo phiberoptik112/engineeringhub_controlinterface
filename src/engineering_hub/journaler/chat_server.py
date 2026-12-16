@@ -73,7 +73,8 @@ _AGENT_CMD_RE = re.compile(
     re.IGNORECASE | re.DOTALL,
 )
 _PROJECT_FLAG_RE = re.compile(r"--project\s+(\S+)", re.IGNORECASE)
-_BACKEND_FLAG_RE = re.compile(r"--backend\s+(mlx|claude)", re.IGNORECASE)
+# mlx, claude, auto, or an llm_profiles name such as deepseek-cloud
+_BACKEND_FLAG_RE = re.compile(r"--backend\s+([A-Za-z0-9][\w.:-]*)", re.IGNORECASE)
 _WEB_FLAG_RE = re.compile(r"--web\b", re.IGNORECASE)
 _NO_WEB_FLAG_RE = re.compile(r"--no-web\b", re.IGNORECASE)
 _DISPATCH_CONFIRM_RE = re.compile(

@@ -26,7 +26,7 @@ import json
 import logging
 import re
 from collections.abc import Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import date, datetime, time, timedelta
 from pathlib import Path
 from typing import Any
@@ -320,7 +320,10 @@ def pick_notes_for_review(spec: JobSpec, ctx: JobContext) -> list[str]:
     skip_dirs = tuple(
         d.rstrip("/") + "/" for d in spec.options.get("skip_dirs", ["timesheets"])
     )
-    index = VaultIndex.build(ctx.roam_dir)
+    from engineering_hub.llm.profiles import guard_index
+
+    # A cloud model profile never picks a private note.
+    index, _ = guard_index(VaultIndex.build(ctx.roam_dir), ctx.backend_factory)
     today = ctx.now.date()
     candidates = []
     for rel, note in index.notes.items():
@@ -561,6 +564,7 @@ class Director:
         model_label: str = "",
         quiet_seconds: float = 120,
         runners: dict[str, Callable[[JobSpec, JobContext], JobResult]] | None = None,
+        profiles: Any = None,
     ) -> None:
         self.specs = specs
         self.queue = queue
@@ -573,6 +577,31 @@ class Director:
         self.model_label = model_label
         self.quiet_seconds = quiet_seconds
         self.runners = runners or RUNNERS
+        # Optional engineering_hub.llm.profiles.ProfileRegistry: a job with
+        # ``model: <profile>`` runs on that profile instead of the global provider.
+        self.profiles = profiles
+
+    def _model_for(
+        self, spec: JobSpec
+    ) -> tuple[JobSpec, Callable[[], Any] | None, str, str | None]:
+        """Resolve a job's ``model:`` option to ``(spec, factory, label, error)``.
+
+        The profile's ``max_input_tokens`` / ``response_tokens`` become the job's
+        ``max_context_tokens`` / ``response_tokens`` unless the job sets them.
+        """
+        name = spec.options.get("model")
+        if not name:
+            return spec, self.backend_factory, self.model_label, None
+        if self.profiles is None or name not in self.profiles:
+            return spec, None, "", f"unknown model profile '{name}'"
+        profile = self.profiles.get(name)
+        options = dict(spec.options)
+        if profile.max_input_tokens and "max_context_tokens" not in options:
+            options["max_context_tokens"] = profile.max_input_tokens
+        if profile.response_tokens and "response_tokens" not in options:
+            options["response_tokens"] = profile.response_tokens
+        spec = replace(spec, options=options)
+        return spec, self.profiles.factory(name), profile.label, None
 
     def due(self, now: datetime) -> list[JobSpec]:
         return [s for s in self.specs if is_due(s, self.state.last_run(s.name), now)]
@@ -627,7 +656,12 @@ class Director:
 
         failed = 0
         for spec in todo:
-            if spec.uses_llm and self.backend_factory is None and not dry_run:
+            spec, backend_factory, model_label, model_error = self._model_for(spec)
+            if spec.uses_llm and model_error:
+                out(f"{spec.name}: FAILED: {model_error}")
+                failed += 1
+                continue
+            if spec.uses_llm and backend_factory is None and not dry_run:
                 out(f"{spec.name}: skipped, no LLM backend configured")
                 continue
             ctx = JobContext(
@@ -636,9 +670,9 @@ class Director:
                 state_dir=self.state_dir,
                 director_state=self.state,
                 now=now,
-                backend_factory=self.backend_factory,
+                backend_factory=backend_factory,
                 prompts_dir=self.prompts_dir,
-                model_label=self.model_label,
+                model_label=model_label,
                 dry_run=dry_run,
             )
             try:

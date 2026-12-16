@@ -82,6 +82,7 @@ def build_delegator(
     proposal_dir: Path | None = None,
     zettel_state_path: Path | None = None,
     org_journal_dir: Path | None = None,
+    profile_registry: Any | None = None,
 ) -> AgentDelegator | None:
     """Construct an :class:`AgentDelegator` or return ``None`` if setup fails.
 
@@ -124,6 +125,7 @@ def build_delegator(
             proposal_dir=proposal_dir,
             zettel_state_path=zettel_state_path,
             org_journal_dir=org_journal_dir,
+            profile_registry=profile_registry,
         )
         logger.info(
             "AgentDelegator ready (default backend: %s, skills: %s)",
@@ -334,10 +336,26 @@ class AgentDelegator:
         proposal_dir: Path | None = None,
         zettel_state_path: Path | None = None,
         org_journal_dir: Path | None = None,
+        profile_registry: Any | None = None,
     ) -> None:
         self._default_backend = default_backend.lower()
         self._anthropic_worker = anthropic_worker
         self._pi_executor = pi_executor
+        # Named llm_profiles (engineering_hub.llm.profiles.ProfileRegistry):
+        # ``/agent blender --backend deepseek-cloud`` runs that agent on the
+        # profile's backend, with tool calling where the provider supports it.
+        self._profiles = profile_registry
+        self._profile_workers: dict[str, AgentWorker] = {}
+        self._worker_kwargs: dict[str, Any] = dict(
+            prompts_dir=prompts_dir,
+            output_dir=output_dir,
+            max_tokens=_DELEGATE_MAX_OUTPUT_TOKENS,
+            corpus_service=corpus_service,
+            memory_service=memory_service,
+            proposal_dir=proposal_dir,
+            zettel_state_path=zettel_state_path,
+            org_journal_dir=org_journal_dir,
+        )
 
         self._registry = AgentRegistry()
         self._mlx_adapter = JournalerMLXBackendAdapter(mlx_backend)
@@ -381,7 +399,8 @@ class AgentDelegator:
             agent_type: Agent name (e.g. "research", "technical-writer"). Aliases accepted.
             description: Task description text.
             project_id: Optional Django project ID for context enrichment.
-            backend: "auto", "mlx", or "claude". Overrides default_backend for this call.
+            backend: "auto", "mlx", "claude", or an llm_profiles name.  Overrides
+                default_backend for this call.
             journaler_context: Optional markdown block (loaded files, corpus excerpts)
                 assembled by the Journaler before delegation.
 
@@ -406,7 +425,16 @@ class AgentDelegator:
         if resolved_type == AgentType.CODE_ENGINEER.value:
             return self._delegate_code_task(description, project_id, journaler_context)
 
+        if not self.is_known_backend(backend):
+            options = ", ".join(["mlx", "claude", "auto", *self.profile_names()])
+            return f"Unknown backend '{backend}'. Use one of: {options}."
+
         worker = self._select_worker(backend)
+        if worker is None and self._profile_name(backend) is not None:
+            return (
+                f"Model profile '{backend}' could not be started. Check llm_profiles in "
+                "config (for Ollama Cloud, run `ollama signin` and pull the :cloud tag)."
+            )
         if worker is None:
             return (
                 "No agent backend is available. "
@@ -622,9 +650,40 @@ class AgentDelegator:
     # Internal helpers
     # ------------------------------------------------------------------
 
+    def is_known_backend(self, backend: str) -> bool:
+        """True for mlx/claude/auto and for any configured llm_profiles name."""
+        if backend.lower() in {"mlx", "claude", "auto"}:
+            return True
+        return self._profile_name(backend) is not None
+
+    def profile_names(self) -> list[str]:
+        return self._profiles.names() if self._profiles is not None else []
+
+    def _profile_name(self, backend: str) -> str | None:
+        if self._profiles is None:
+            return None
+        for name in self._profiles.names():
+            if name.lower() == backend.lower():
+                return name
+        return None
+
+    def _profile_worker(self, name: str) -> AgentWorker | None:
+        if name not in self._profile_workers:
+            try:
+                backend = self._profiles.build(name)
+            except Exception as exc:
+                logger.warning("Model profile %s unavailable: %s", name, exc)
+                return None
+            self._profile_workers[name] = AgentWorker(backend=backend, **self._worker_kwargs)
+        return self._profile_workers[name]
+
     def _select_worker(self, backend: str) -> AgentWorker | None:
         """Select the appropriate AgentWorker for the given backend string."""
         effective = backend.lower() if backend.lower() != "auto" else self._default_backend
+
+        profile = self._profile_name(effective)
+        if profile is not None:
+            return self._profile_worker(profile)
 
         if effective == "claude":
             if self._anthropic_worker:
@@ -644,6 +703,9 @@ class AgentDelegator:
         """Human-readable label for the backend actually used."""
         if worker is self._anthropic_worker:
             return "Claude API"
+        for name, w in self._profile_workers.items():
+            if w is worker:
+                return self._profiles.get(name).label
         return "local MLX"
 
     def _skill_display_name(self, agent_type: str) -> str:
@@ -654,6 +716,8 @@ class AgentDelegator:
         parts = ["local MLX (always available)"]
         if self._anthropic_worker:
             parts.append("Claude API (configured)")
+        for name in self.profile_names():
+            parts.append(f"{name} (model profile)")
         return ", ".join(parts)
 
 
