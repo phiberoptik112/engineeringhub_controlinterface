@@ -1305,6 +1305,7 @@ def _background_work_tick(
             task.description,
             backend=config.background_work_agent_backend,
             journaler_context=enriched_context,
+            unattended=True,
         )
     except Exception as exc:
         logger.warning("Background work task failed: %s", exc)

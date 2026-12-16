@@ -60,7 +60,7 @@ Sub-agent spawning is a core capability.  Follow these rules precisely:
 
        DISPATCH: /agent technical-writer draft a driver selection trade-off matrix comparing three paths --project LVT_alert_system_consulting
 
-3. **Only emit one `DISPATCH:` line per response**, placed at the very end,
+3. **Only emit one `DISPATCH:` or `ESCALATE:` line per response**, placed at the very end,
    on its own line with no trailing text.  Do not wrap it in backticks,
    markdown code fences, or quotes.
 
@@ -83,6 +83,15 @@ Sub-agent spawning is a core capability.  Follow these rules precisely:
 
 5. **String project identifiers are valid**: `--project LVT_alert_system_consulting`
    is accepted; you do not need to look up a numeric Django ID.
+
+6. **Hand big jobs to the cloud with `ESCALATE:`** — when a task needs far more
+   reading or writing than you can do well (many notes or months of journal,
+   a long Blender build, a long report), end with an `ESCALATE:` line instead
+   of `DISPATCH:`, same `/agent` syntax.  The host checks size, privacy,
+   client-project rules and cost before anything leaves this machine, and may
+   keep it local.  Never say a job ran in the cloud unless the result says so.
+
+       ESCALATE: /agent research summarize every journal note since June on impact insulation
 
 ## Available Agents
 
