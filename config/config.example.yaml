@@ -64,6 +64,28 @@ llm_provider: "anthropic"
 #   private_tags: ["private"]     # #+filetags that keep a note off cloud profiles
 #   private_dirs: []              # vault-relative folders, e.g. ["personal", "health"]
 
+# Cloud hand-off: `/agent ... --backend auto` (the default) stays on the local
+# model unless the job is measurably big, then goes to cloud_profile, after the
+# privacy, client-project and spend checks. One-off jobs over confirm_above_usd
+# wait for you to resend them with --backend <cloud profile>. Client projects
+# (--project) never go to a cloud profile unless listed in cloud_projects, even
+# with an explicit --backend. Try it without running anything:
+#   engineering-hub route "summarize every note on impact testing" --notes 40
+# llm_routing:
+#   enabled: true
+#   local_profile: qwen-122b        # omit to keep journaler's default backend
+#   cloud_profile: deepseek-cloud
+#   max_local_input_tokens: 32000
+#   max_local_notes: 20
+#   max_local_tool_calls: 8
+#   max_local_output_tokens: 4000
+#   confirm_above_usd: 0.25
+#   run_cap_usd: 0.50
+#   daily_cap_usd: 1.00             # per cloud profile, UTC day
+#   cloud_projects: []              # client projects allowed in the cloud
+#   agent_tool_calls: {blender: 12}
+#   agent_output_tokens: {technical-writer: 6000}
+
 django:
   # Django consultingmanager API URL
   api_url: "http://localhost:8000/api"

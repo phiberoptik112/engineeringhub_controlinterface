@@ -200,6 +200,14 @@ class UsageLog:
             if r.get("profile") == profile and str(r.get("ts", "")).startswith(month)
         )
 
+    def day_spend(self, profile: str, now: datetime | None = None) -> float:
+        day = (now or datetime.now(UTC)).strftime("%Y-%m-%d")
+        return sum(
+            float(r.get("cost_usd") or 0.0)
+            for r in self.records()
+            if r.get("profile") == profile and str(r.get("ts", "")).startswith(day)
+        )
+
     def summary(self, now: datetime | None = None) -> dict[str, dict[str, float]]:
         """This month's calls, tokens and cost per profile."""
         month = (now or datetime.now(UTC)).strftime("%Y-%m")
@@ -407,12 +415,15 @@ class ProfileRegistry:
         privacy: PrivacyRules | None = None,
         usage_log: UsageLog | None = None,
         builders: dict[str, Builder] | None = None,
+        routing: Any = None,
     ) -> None:
         self.profiles = profiles
         self.settings = settings
         self.privacy = privacy or PrivacyRules()
         self.usage_log = usage_log
         self._builders = builders or {}
+        # engineering_hub.llm.routing.RoutingRules, or None when not configured
+        self.routing = routing
 
     @classmethod
     def from_settings(cls, settings: Any, **kw: Any) -> ProfileRegistry:
@@ -428,6 +439,11 @@ class ProfileRegistry:
             log = UsageLog(Path(state_dir) / "llm_usage.jsonl")
         kw.setdefault("privacy", privacy)
         kw.setdefault("usage_log", log)
+        raw_routing = getattr(settings, "llm_routing", None)
+        if raw_routing and "routing" not in kw:
+            from engineering_hub.llm.routing import RoutingRules
+
+            kw["routing"] = RoutingRules.from_dict(dict(raw_routing))
         return cls(profiles, settings=settings, **kw)
 
     def __contains__(self, name: object) -> bool:

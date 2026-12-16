@@ -392,6 +392,8 @@ class AgentDelegator:
         anthropic_web_search: bool = False,
         anthropic_web_search_tool_version: str = "web_search_20250305",
         anthropic_web_search_max_uses: int = 3,
+        escalate: bool = False,
+        unattended: bool = False,
     ) -> str:
         """Execute a task via the selected backend and return the result as a string.
 
@@ -403,6 +405,11 @@ class AgentDelegator:
                 default_backend for this call.
             journaler_context: Optional markdown block (loaded files, corpus excerpts)
                 assembled by the Journaler before delegation.
+            escalate: The local model asked to hand this job to the cloud
+                (an ``ESCALATE:`` line).  Counts as one reason; every routing
+                check still applies.
+            unattended: No one is there to confirm (background work).  A
+                routed job over the confirm amount then runs locally instead.
 
         Returns:
             Formatted result string for display in the Journaler chat.
@@ -428,6 +435,40 @@ class AgentDelegator:
         if not self.is_known_backend(backend):
             options = ", ".join(["mlx", "claude", "auto", *self.profile_names()])
             return f"Unknown backend '{backend}'. Use one of: {options}."
+
+        # Cloud hand-off: client projects stay local, and "auto" may route a
+        # big job to the cloud profile (engineering_hub.llm.routing).
+        refused = self._cloud_project_refusal(backend, project_id)
+        if refused:
+            return refused
+        decision = None
+        if backend.lower() == "auto":
+            decision = self.route_task(
+                resolved_type,
+                description,
+                journaler_context,
+                project_id=project_id,
+                escalate=escalate,
+            )
+            if decision is not None:
+                if decision.is_cloud and decision.needs_confirm:
+                    if not unattended:
+                        return self._confirm_message(
+                            resolved_type, description, project_id, decision
+                        )
+                    decision = self._keep_local(
+                        decision,
+                        f"estimated ${decision.est_cost_usd:.2f} needs your OK, "
+                        "and this run is unattended",
+                    )
+                backend = decision.backend
+                if decision.is_cloud:
+                    from engineering_hub.llm.routing import handoff_brief
+
+                    journaler_context = (
+                        handoff_brief(decision, description)
+                        + ("\n\n" + journaler_context if journaler_context else "")
+                    )
 
         worker = self._select_worker(backend)
         if worker is None and self._profile_name(backend) is not None:
@@ -507,9 +548,20 @@ class AgentDelegator:
                 f"**{self._skill_display_name(resolved_type)} — "
                 f"completed via {backend_label}**"
             )
+            if decision is not None and decision.is_cloud:
+                header += (
+                    f"\nHanded to {decision.backend} (est. ${decision.est_cost_usd:.2f}): "
+                    + "; ".join(decision.reasons)
+                )
+            elif decision is not None and decision.kept_local_because:
+                header += f"\nKept local: {decision.kept_local_because}"
             if result.output_path:
                 header += f"\nOutput saved to: `{result.output_path}`"
             body = result.agent_response or "(No response text returned)"
+            if decision is not None and decision.is_cloud:
+                warnings = self._check_cloud_result(body)
+                if warnings:
+                    header += "\nCheck before filing: " + "; ".join(warnings[:5])
             return f"{header}\n\n{body}"
         else:
             return (
@@ -649,6 +701,119 @@ class AgentDelegator:
     # ------------------------------------------------------------------
     # Internal helpers
     # ------------------------------------------------------------------
+
+    # ------------------------------------------------------------------
+    # Cloud hand-off
+    # ------------------------------------------------------------------
+
+    def routing_rules(self) -> Any:
+        """The llm_routing rules, or defaults (no automatic hand-off)."""
+        from engineering_hub.llm.routing import RoutingRules
+
+        rules = getattr(self._profiles, "routing", None) if self._profiles else None
+        return rules if rules is not None else RoutingRules()
+
+    def route_task(
+        self,
+        agent_type: str,
+        description: str,
+        journaler_context: str = "",
+        *,
+        project_id: int | str | None = None,
+        escalate: bool = False,
+    ) -> Any:
+        """Where an ``auto`` job would run, or None when routing is off."""
+        rules = self.routing_rules()
+        if not rules.enabled or self._profiles is None:
+            return None
+        from engineering_hub.llm.routing import (
+            estimate_scope,
+            loaded_file_labels,
+            private_material,
+            route,
+        )
+
+        scope = estimate_scope(
+            rules,
+            agent_type,
+            description,
+            journaler_context,
+            notes=len(loaded_file_labels(journaler_context)),
+            project=project_id,
+            private_notes=private_material(
+                journaler_context, getattr(self._profiles, "privacy", None)
+            ),
+            escalate=escalate,
+        )
+        return route(scope, rules, self._profiles)
+
+    def _keep_local(self, decision: Any, because: str) -> Any:
+        from engineering_hub.llm.routing import RouteDecision
+
+        return RouteDecision(
+            "local",
+            self.routing_rules().local_profile or "auto",
+            decision.scope,
+            reasons=decision.reasons,
+            kept_local_because=because,
+        )
+
+    def _cloud_project_refusal(self, backend: str, project_id: int | str | None) -> str | None:
+        """A refusal when a client project would go to a cloud profile."""
+        name = self._profile_name(backend)
+        if name is None or project_id is None:
+            return None
+        try:
+            profile = self._profiles.get(name)
+        except Exception:
+            return None
+        if not profile.is_cloud or self.routing_rules().project_allowed(project_id):
+            return None
+        return (
+            f"Not sent to {name}: project '{project_id}' stays on this machine. "
+            "To allow the cloud for it, add it to llm_routing.cloud_projects in config."
+        )
+
+    def _confirm_message(
+        self,
+        agent_type: str,
+        description: str,
+        project_id: int | str | None,
+        decision: Any,
+    ) -> str:
+        cmd = f"/agent {agent_type} {description}"
+        if project_id is not None:
+            cmd += f" --project {project_id}"
+        cmd += f" --backend {decision.backend}"
+        return (
+            f"This job is bigger than the local model handles well "
+            f"({'; '.join(decision.reasons)}). It would run on {decision.backend} "
+            f"for about ${decision.est_cost_usd:.2f}, which is over the "
+            f"${self.routing_rules().confirm_above_usd:.2f} confirm amount, so it "
+            "hasn't run.\n\nTo run it in the cloud, send:\n"
+            f"`{cmd}`\n\nTo keep it local, add `--backend mlx` (or your local profile)."
+        )
+
+    def _check_cloud_result(self, text: str) -> list[str]:
+        """Links in a cloud answer that don't resolve in the local vault."""
+        from engineering_hub.llm.routing import check_result, collect_org_ids
+
+        if "[[" not in (text or ""):
+            return []
+        journal = self._worker_kwargs.get("org_journal_dir")
+        settings = getattr(self._profiles, "settings", None)
+        if journal is None and settings is not None:
+            journal = getattr(settings, "org_journal_dir", None)
+        if journal is None:
+            return []
+        journal = Path(journal).expanduser()
+        roots = [journal, journal.parent]  # the roam root is the journal's parent
+        try:
+            ids = collect_org_ids([journal.parent])
+            return check_result(text, roots=roots, known_ids=ids or None)
+        except Exception as exc:  # never fail a finished run over the check
+            logger.debug("Cloud result check skipped: %s", exc)
+            return []
 
     def is_known_backend(self, backend: str) -> bool:
         """True for mlx/claude/auto and for any configured llm_profiles name."""
