@@ -16,9 +16,24 @@ from rich.panel import Panel
 from rich.table import Table
 from rich.text import Text
 
+from engineering_hub import herdr_status
 from engineering_hub.actions.file_ingest import read_path_content_for_load
+from engineering_hub.code.project_registry import CodeProjectError
+from engineering_hub.code.project_setup import (
+    attach_code_project,
+    create_scratch_project,
+    default_scratch_name,
+    prepare_existing_project,
+    scratch_root_for,
+)
 from engineering_hub.config.loader import find_config_file
 from engineering_hub.config.settings import Settings
+from engineering_hub.journaler.chat_server import run_agent_command
+from engineering_hub.journaler.code_project_recovery import (
+    CodeProjectRecovery,
+    resolve_project_choice,
+)
+from engineering_hub.journaler.project_slash import handle_project_slash_command
 from engineering_hub.journaler.constants import (
     DEFAULT_JOURNALER_MLX_MODEL_ID,
     JOURNALER_CONVERSATION_EXPORT_DIRNAME,
@@ -28,7 +43,8 @@ from engineering_hub.journaler.engine import (
     ConversationEngine,
     _is_model_cached,
 )
-from engineering_hub.journaler.file_browser import browse_org_roam
+from engineering_hub.journaler.file_browser import browse_load_files, browse_org_roam
+from engineering_hub.journaler.load_slash import parse_load_slash
 from engineering_hub.journaler.output_limit import (
     Action,
     GenerationOutcome,
@@ -45,6 +61,7 @@ from engineering_hub.journaler.model_profiles import (
     model_status_data,
     parse_model_slash_message,
     resolve_journaler_model_spec,
+    spec_from_journaler_config,
 )
 from engineering_hub.horn_iterator import service as horn_service
 from engineering_hub.journaler.timesheet_slash import handle_timesheet_slash_command
@@ -257,7 +274,7 @@ def _execute_journaler_export(
 
     if summarize:
         log.print("[bold]Loading model for summarized export...[/bold]")
-        backend = build_journaler_mlx_backend(spec)
+        backend = build_journaler_mlx_backend(spec, settings=settings)
         engine = ConversationEngine(
             backend=backend,
             system_prompt="You format chat transcripts into Emacs org mode.",
@@ -484,6 +501,10 @@ def cmd_start(args: argparse.Namespace) -> int:
     console.print(f"  Notes: {settings.notes_file}")
     console.print(f"  Outputs: {settings.output_dir}")
 
+    herdr_status.configure(
+        agent="orchestrator",
+        resume_argv=["engineering-hub", *sys.argv[1:]],
+    )
     try:
         orchestrator = Orchestrator(settings)
         orchestrator.run()
@@ -579,6 +600,10 @@ def cmd_run_once(args: argparse.Namespace) -> int:
 
     console.print("[bold]Processing pending tasks...[/bold]")
 
+    herdr_status.configure(
+        agent="orchestrator",
+        resume_argv=["engineering-hub", *sys.argv[1:]],
+    )
     try:
         orchestrator = Orchestrator(settings)
         results = orchestrator.process_pending_now()
@@ -797,6 +822,225 @@ def cmd_mcp_server(args: argparse.Namespace) -> int:
     return 0
 
 
+def _read_chat_line(prompt: str) -> str | None:
+    """Read a line; Ctrl-C / EOF returns ``None`` without leaving chat.
+
+    Used by the code-project recovery prompts, which are real stdin waits.
+    """
+    herdr_status.report("blocked", "choose a code project", agent="journaler")
+    try:
+        return input(prompt).strip()
+    except (KeyboardInterrupt, EOFError):
+        return None
+    finally:
+        herdr_status.report("working", "responding", agent="journaler")
+
+
+def _prompt_code_project(
+    chat_console: Console,
+    recovery: CodeProjectRecovery,
+    *,
+    settings: Settings | None,
+    delegator: object | None,
+    workspace_dir: Path | None,
+) -> str | None:
+    """Ask the user to pick, register, or scratch a code-engineer project.
+
+    Ctrl-C / EOF cancel without leaving the chat loop.
+    """
+    names = list(recovery.registered)
+    attempted = recovery.attempted
+    label = "none" if attempted in ("", "None", "none") else attempted
+    chat_console.print(
+        f"\n[yellow]code-engineer needs a registered repository[/yellow] "
+        f"(got [bold]{escape(label)}[/bold])."
+    )
+    if names:
+        chat_console.print("[cyan]Registered projects:[/cyan]")
+        for index, name in enumerate(names, 1):
+            chat_console.print(f"  [{index}] {escape(name)}")
+        if len(names) == 1:
+            chat_console.print(
+                f"  [y] Retry on [bold]{escape(names[0])}[/bold]"
+            )
+    else:
+        chat_console.print("[dim]No repositories are registered yet.[/dim]")
+    chat_console.print("  [n] New — register an existing directory as a code project")
+    chat_console.print("  [s] Scratch — create a git dir for drafting scripts and ideas")
+    prompt = "Project number, name, n, or s (Enter to cancel): "
+
+    while True:
+        reply = _read_chat_line(prompt)
+        if reply is None or not reply:
+            return None
+        lowered = reply.lower()
+        if lowered in {"n", "new"}:
+            return _prompt_register_new_project(
+                chat_console,
+                settings=settings,
+                delegator=delegator,
+                workspace_dir=workspace_dir,
+            )
+        if lowered in {"s", "scratch"}:
+            return _prompt_create_scratch_project(
+                chat_console,
+                settings=settings,
+                delegator=delegator,
+                workspace_dir=workspace_dir,
+            )
+        chosen = resolve_project_choice(reply, names)
+        if chosen:
+            return chosen
+        chat_console.print(
+            "[red]Not a registered project.[/red] "
+            "[dim]Try a number, name, n (new), s (scratch), or Enter to cancel.[/dim]"
+        )
+
+
+def _prompt_register_new_project(
+    chat_console: Console,
+    *,
+    settings: Settings | None,
+    delegator: object | None,
+    workspace_dir: Path | None,
+) -> str | None:
+    """Walk through registering an existing (or newly created) directory."""
+    if settings is None:
+        chat_console.print("[red]Cannot register a project without workspace settings.[/red]")
+        return None
+    name = _read_chat_line("Project id (short name): ")
+    if not name:
+        return None
+    path_raw = _read_chat_line("Path to directory: ")
+    if not path_raw:
+        return None
+    path = Path(path_raw).expanduser()
+    git_init = False
+    if not path.exists():
+        create = _read_chat_line(f"{path} does not exist. Create it? [y/N]: ")
+        if create is None or create.lower() not in {"y", "yes"}:
+            return None
+        try:
+            path.mkdir(parents=True, exist_ok=True)
+        except OSError as exc:
+            chat_console.print(f"[red]Could not create directory:[/red] {escape(str(exc))}")
+            return None
+        git_init = True
+    elif not (path / ".git").exists():
+        init = _read_chat_line("Not a git repo. Initialize git here? [Y/n]: ")
+        if init is None:
+            return None
+        if init.lower() in {"", "y", "yes"}:
+            git_init = True
+        else:
+            chat_console.print("[dim]Cancelled — code-engineer needs a git repository.[/dim]")
+            return None
+    taken = list(getattr(delegator, "code_project_names", lambda: [])())
+    taken.extend(str(k) for k in (settings.code_projects or {}))
+    try:
+        project = prepare_existing_project(
+            name, path, git_init=git_init, taken_names=taken
+        )
+        overlay = attach_code_project(
+            project,
+            settings=settings,
+            delegator=delegator,
+            config_path=find_config_file(),
+            workspace_dir=workspace_dir or settings.workspace_dir,
+        )
+    except CodeProjectError as exc:
+        chat_console.print(f"[red]{escape(str(exc))}[/red]")
+        return None
+    except Exception as exc:
+        chat_console.print(f"[red]Could not register project:[/red] {escape(str(exc))}")
+        return None
+    chat_console.print(
+        f"[green]Registered `{escape(project.name)}` at `{escape(str(project.path))}`[/green]\n"
+        f"[dim]Saved to {escape(str(overlay))}[/dim]"
+    )
+    return project.name
+
+
+def _prompt_create_scratch_project(
+    chat_console: Console,
+    *,
+    settings: Settings | None,
+    delegator: object | None,
+    workspace_dir: Path | None,
+) -> str | None:
+    """Create a scratch git workspace and register it."""
+    if settings is None:
+        chat_console.print("[red]Cannot create a scratch project without workspace settings.[/red]")
+        return None
+    suggested = default_scratch_name()
+    name = _read_chat_line(f"Scratch name [{suggested}]: ")
+    if name is None:
+        return None
+    taken = list(getattr(delegator, "code_project_names", lambda: [])())
+    taken.extend(str(k) for k in (settings.code_projects or {}))
+    root = scratch_root_for(workspace_dir or settings.workspace_dir)
+    try:
+        project = create_scratch_project(
+            scratch_root=root,
+            name=name or None,
+            taken_names=taken,
+        )
+        overlay = attach_code_project(
+            project,
+            settings=settings,
+            delegator=delegator,
+            config_path=find_config_file(),
+            workspace_dir=workspace_dir or settings.workspace_dir,
+        )
+    except CodeProjectError as exc:
+        chat_console.print(f"[red]{escape(str(exc))}[/red]")
+        return None
+    except Exception as exc:
+        chat_console.print(f"[red]Could not create scratch project:[/red] {escape(str(exc))}")
+        return None
+    chat_console.print(
+        f"[green]Created scratch `{escape(project.name)}` at `{escape(str(project.path))}`[/green]\n"
+        f"[dim]Saved to {escape(str(overlay))}[/dim]"
+    )
+    return project.name
+
+
+def _run_interactive_agent_command(
+    raw: str,
+    delegator: object | None,
+    journal_ctx: object,
+    engine: ConversationEngine | None,
+    chat_console: Console,
+    settings: Settings | None = None,
+) -> str:
+    """Run ``/agent`` and, on a missing code project, prompt and retry."""
+    workspace_dir = None
+    if settings is not None:
+        workspace_dir = settings.workspace_dir
+    elif journal_ctx is not None and hasattr(journal_ctx, "workspace_dir"):
+        workspace_dir = Path(journal_ctx.workspace_dir)
+
+    def _choose(recovery: CodeProjectRecovery) -> str | None:
+        return _prompt_code_project(
+            chat_console,
+            recovery,
+            settings=settings,
+            delegator=delegator,
+            workspace_dir=workspace_dir,
+        )
+
+    return run_agent_command(
+        raw,
+        delegator,  # type: ignore[arg-type]
+        journal_ctx,  # type: ignore[arg-type]
+        engine=engine,
+        choose_project=_choose,
+        on_retry=lambda name: chat_console.print(
+            f"[dim]Retrying code-engineer on `{escape(name)}`…[/dim]"
+        ),
+    )
+
+
 def _handle_domain_shift_confirmation(
     engine: ConversationEngine,
     delegator: object | None,
@@ -926,7 +1170,12 @@ def _handle_output_command(
 def _interactive_output_choice(
     chat_console: Console,
 ) -> "Callable[[GenerationOutcome], Action | None]":
-    """Build a choice provider that prompts the user when output is truncated."""
+    """Build a choice provider that prompts the user when output is truncated.
+
+    Menu labels are escaped before printing: Rich markup treats lowercase tags
+    such as ``[s]`` / ``[c]`` / ``[f]`` as styles and would otherwise strip the
+    choice keys from the displayed menu.
+    """
 
     def _provider(outcome: "GenerationOutcome") -> "Action | None":
         phase_note = (
@@ -934,34 +1183,59 @@ def _interactive_output_choice(
             if outcome.phase == "thinking"
             else ""
         )
-        chat_console.print(
-            f"\n[yellow]Output may be incomplete[/yellow] "
-            f"(reason: {outcome.reason}{phase_note}).\n"
+        # Numbered keys avoid Rich style-tag collisions; escape the body so any
+        # future bracketed labels still render literally.
+        menu = (
             "\n"
-            "  [s] Summarize history and retry\n"
+            "  [1] Summarize history and retry\n"
             "      Compress older exchanges to free context, then ask the model again.\n"
             "      The cut-off reply stays in context but is not summarized.\n"
             "\n"
-            "  [S] Summarize history + partial answer, then retry\n"
-            "      Same as [s], and also summarizes the incomplete reply into a brief.\n"
+            "  [2] Summarize history + partial answer, then retry\n"
+            "      Same as [1], and also summarizes the incomplete reply into a brief.\n"
             "      Use when both chat history and the partial answer are using space.\n"
             "\n"
-            "  [c] Continue (same turn)\n"
+            "  [3] Continue (same turn)\n"
             "      Resume where generation stopped and append more text to this reply.\n"
             "      May run several hidden passes; output is stitched into one message.\n"
             "\n"
-            "  [f] Continue (new follow-up turn)\n"
+            "  [4] Continue (new follow-up turn)\n"
             "      Continue via an explicit follow-up request after the partial reply.\n"
             "      Use when you want a separate continuation pass instead of a seamless seam.\n"
             "\n"
             "  [Enter] Stop and keep partial\n"
             "      Accept the incomplete answer as-is; no further generation."
         )
+        chat_console.print(
+            f"\n[yellow]Output may be incomplete[/yellow] "
+            f"(reason: {escape(str(outcome.reason))}{escape(phase_note)})."
+            f"{escape(menu)}\n"
+            "\n"
+            "[dim]Type 1–4 from the list above "
+            "(1=summarize history, 2=summarize both, "
+            "3=continue same turn, 4=continue as follow-up), "
+            "or press Enter to keep the partial answer.[/dim]"
+        )
+        herdr_status.report(
+            "blocked",
+            "output may be incomplete",
+            agent="journaler",
+        )
         try:
-            choice = input("Choice [s/S/c/f, or Enter to stop]: ").strip()
+            choice = input(
+                "Your choice [1=summarize history / 2=summarize both / "
+                "3=continue same / 4=continue follow-up / Enter=stop]: "
+            ).strip()
         except (KeyboardInterrupt, EOFError):
             return "stop"
+        finally:
+            herdr_status.report("working", "responding", agent="journaler")
         mapping: dict[str, Action] = {
+            "1": "summarize_history",
+            "2": "summarize_both",
+            "3": "continue_same",
+            "4": "continue_followup",
+            # Legacy letter shortcuts (still accepted if typed).
             "s": "summarize_history",
             "S": "summarize_both",
             "c": "continue_same",
@@ -1065,6 +1339,7 @@ def _handle_chat_slash_command(
     export_config: object | None = None,
     export_spec: object | None = None,
     task_integrator: object | None = None,
+    topic_finder: object | None = None,
 ) -> None:
     """Intercept and execute a /slash command from the journaler chat loop.
 
@@ -1073,7 +1348,7 @@ def _handle_chat_slash_command(
       /model_browse              Interactive picker for mlx-community models.
       /load <path> [-r]          Load a file or directory into context.
       /load_recent [N] [--days D] [--list]  Load most recently created files across the workspace.
-      /load_browse               Interactive file browser for org-roam files.
+      /load_browse               Choose org-roam or system, then pick files to load.
       /focus <path>|status|off   Focus chat on one technical document.
       /agent_browse              Interactive skill picker for agent delegation.
       /edit_browse               Interactive file browser to set /edit target.
@@ -1100,7 +1375,8 @@ def _handle_chat_slash_command(
       /tasks … /queue            Overnight queue in pending-tasks.org (confirm, commit, rollback).
       /agent … /skills           Delegate to agent personalities (when delegator is configured).
       /history …                 Retrieve prior chat excerpts or dispatch an agent to review them.
-      /validate-latex <path>     Compile a .tex file with pdflatex and report errors/warnings.
+      /integrate [status]        Run Task-Integrator cycle / show status.
+      /topics [find|status]      Topic Finder status, or run a classification cycle.
       /export …                  Export conversation.jsonl to org (same flags as journaler export).
       /zettel …                  Propose/apply Zettelkasten notes from marked journals.
       /model                     Show model, or switch profile / path (see /help).
@@ -1372,9 +1648,28 @@ def _handle_chat_slash_command(
                 "[yellow]/agent requires journal context; start from a configured workspace.[/yellow]"
             )
             return
-        from engineering_hub.journaler.chat_server import _handle_agent_command
+        msg = _run_interactive_agent_command(
+            raw, delegator, journal_ctx, engine, chat_console, export_settings
+        )
+        _print_chat_markdown(chat_console, msg)
+        return
 
-        msg = _handle_agent_command(raw, delegator, journal_ctx, engine=engine)
+    if cmd == "/project":
+        if export_settings is None:
+            chat_console.print(
+                "[yellow]/project requires workspace settings.[/yellow]"
+            )
+            return
+        workspace = export_settings.workspace_dir
+        if journal_ctx is not None and hasattr(journal_ctx, "workspace_dir"):
+            workspace = Path(journal_ctx.workspace_dir)
+        msg = handle_project_slash_command(
+            raw,
+            settings=export_settings,
+            delegator=delegator,
+            config_path=find_config_file(),
+            workspace_dir=workspace,
+        )
         _print_chat_markdown(chat_console, msg)
         return
 
@@ -1633,7 +1928,7 @@ def _handle_chat_slash_command(
             "  [cyan]/load <path> [-r][/cyan]          Load a file or directory into context\n"
             "                                 (-r / --recursive scans subdirectories)\n"
             "  [cyan]/load_recent [N] [--days D] [--list][/cyan]  Load most recently created workspace files\n"
-            "  [cyan]/load_browse[/cyan]               Browse and select org-roam files to load\n"
+            "  [cyan]/load_browse[/cyan]               Choose org-roam or system, then pick files to load\n"
             "  [cyan]/focus <path>[/cyan]               Focus chat on one technical document\n"
             "  [cyan]/focus status|off[/cyan]           Show or leave focus writing mode\n"
             "  [cyan]/focus output <path>[/cyan]        Set intended edited-output path\n"
@@ -1653,10 +1948,16 @@ def _handle_chat_slash_command(
             "  [cyan]/convo[/cyan]                     Browse/switch named conversations (picker)\n"
             "  [cyan]/convo new|list|status|…[/cyan]   Manage conversation sessions\n"
             "  [cyan]/agent <type> <desc>[/cyan]      Delegate to a named agent (see README)\n"
+            "                                 (code-engineer prompts for --project on failure)\n"
+            "  [cyan]/project[/cyan]                  List code-engineer repos; new/scratch to add one\n"
+            "  [cyan]/project new <name> <path>[/cyan]  Register an existing directory [--git-init]\n"
+            "  [cyan]/project scratch [name][/cyan]   Create a scratch git dir for drafting\n"
             "  [cyan]/history <query>[/cyan]           Retrieve prior chat excerpts\n"
             "  [cyan]/history --agent <type> <query>[/cyan]  Have an agent review retrieved history\n"
             "  [cyan]/agent_browse[/cyan]              Browse and pick an agent skill\n"
             "  [cyan]/skills[/cyan]                    List agent delegation skills / personas\n"
+            "  [cyan]/integrate [status][/cyan]       Task-Integrator cycle / status\n"
+            "  [cyan]/topics [find|status][/cyan]     Topic Finder cycle / taxonomy status\n"
             "  [cyan]/validate-latex <path>[/cyan]    Compile a .tex file and report errors\n"
             "                                 (prompts to auto-fix via agent on failure)\n"
             "  [cyan]/export[/cyan]                    Export transcript (`/export --help`)\n"
@@ -1925,20 +2226,14 @@ def _handle_chat_slash_command(
         return
 
     if cmd == "/load":
-        if len(parts) < 2:
-            chat_console.print("[yellow]Usage: /load <path> [-r][/yellow]")
+        try:
+            parsed = parse_load_slash(raw)
+        except ValueError as exc:
+            chat_console.print(f"[yellow]{escape(str(exc))}[/yellow]")
             return
 
-        recursive = "-r" in parts or "--recursive" in parts
-        path_str = next(
-            (p for p in parts[1:] if not p.startswith("-")),
-            None,
-        )
-        if not path_str:
-            chat_console.print("[yellow]Usage: /load <path> [-r][/yellow]")
-            return
-
-        path = Path(path_str).expanduser()
+        recursive = parsed.recursive
+        path = parsed.path
 
         if path.is_dir():
             ok, msg = engine.load_directory(
@@ -2039,7 +2334,7 @@ def _handle_chat_slash_command(
             return
 
         chat_console.print("[dim]Opening file browser… (Esc or q to cancel)[/dim]")
-        selected = browse_org_roam(org_roam_dir, SUPPORTED_EXTENSIONS)
+        selected = browse_load_files(org_roam_dir, SUPPORTED_EXTENSIONS)
 
         if not selected:
             chat_console.print("[dim]No files selected.[/dim]")
@@ -2361,6 +2656,33 @@ def _handle_chat_slash_command(
         )
         return
 
+    if cmd == "/topics":
+        if topic_finder is None:
+            chat_console.print(
+                "[yellow]/topics requires a configured Topic Finder "
+                "(start from a configured workspace).[/yellow]"
+            )
+            return
+        sub = parts[1].lower() if len(parts) > 1 else ""
+        if sub in ("", "status"):
+            chat_console.print(f"[green]{escape(topic_finder.status_summary())}[/green]")
+            return
+        if sub != "find":
+            chat_console.print("[yellow]Usage: /topics [find|status][/yellow]")
+            return
+        from engineering_hub.journaler.topic_finder import heuristic_seeds_from_context
+
+        chat_console.print("[dim]Running Topic Finder cycle…[/dim]")
+        result = topic_finder.run_cycle(
+            heuristic_seeds=heuristic_seeds_from_context(journal_ctx)
+        )
+        chat_console.print(f"[green]{escape(result.summary())}[/green]")
+        chat_console.print(
+            f"[dim]Review and reply inline under "
+            f"'* {topic_finder.conversation_section}' in today's journal.[/dim]"
+        )
+        return
+
     chat_console.print(
         f"[yellow]Unknown command '{cmd}'. Type /help for available commands.[/yellow]"
     )
@@ -2487,6 +2809,11 @@ def cmd_journaler(args: argparse.Namespace) -> int:
         load_slack_tokens=settings.journaler_load_slack_tokens,
         agent_backend=settings.journaler_agent_backend,
         skills_dir=settings.journaler_skills_dir,
+        mlx_server_enabled=settings.mlx_server_enabled,
+        mlx_server_base_url=settings.mlx_server_base_url,
+        mlx_server_api_key=settings.mlx_server_api_key,
+        mlx_server_timeout_s=settings.mlx_server_timeout_s,
+        mlx_server_offer_start=settings.mlx_server_offer_start,
         watch_dirs=list(settings.journaler_watch_dirs)
         if settings.journaler_watch_dirs
         else None,
@@ -2527,6 +2854,12 @@ def cmd_journaler(args: argparse.Namespace) -> int:
         task_integrator_max_questions=settings.journaler_task_integrator_max_questions,
         task_integrator_weekdays_only=settings.journaler_task_integrator_weekdays_only,
         task_integrator_max_tokens=settings.journaler_task_integrator_max_tokens,
+        topic_finder_enabled=settings.journaler_topic_finder_enabled,
+        topic_finder_interval_min=settings.journaler_topic_finder_interval_min,
+        topic_finder_conversation_section=settings.journaler_topic_finder_conversation_section,
+        topic_finder_map_section=settings.journaler_topic_finder_map_section,
+        topic_finder_max_questions=settings.journaler_topic_finder_max_questions,
+        topic_finder_max_tokens=settings.journaler_topic_finder_max_tokens,
         conversations=conversations_config_from_settings(settings),
     )
 
@@ -2579,7 +2912,17 @@ def cmd_journaler(args: argparse.Namespace) -> int:
 
         chat_model_ctx = JournalerChatModelContext(settings, spec)
         console.print("[bold]Loading Journaler model for interactive chat...[/bold]")
-        backend = build_journaler_mlx_backend(chat_model_ctx.spec)
+        from engineering_hub.agents.mlx_server import offer_start_mlx_server_if_needed
+
+        _herdr_resume = ["engineering-hub", *sys.argv[1:]]
+        herdr_status.configure(agent="journaler", resume_argv=_herdr_resume)
+        offer_start_mlx_server_if_needed(
+            settings,
+            chat_model_ctx.spec.model_path,
+            console=console,
+            state_dir=config.state_dir,
+        )
+        backend = build_journaler_mlx_backend(chat_model_ctx.spec, settings=settings)
         ctx = JournalContext(
             org_roam_dir=config.org_roam_dir,
             journal_dir=config.journal_dir,
@@ -2638,6 +2981,15 @@ def cmd_journaler(args: argparse.Namespace) -> int:
         conv_status = attach_conversations_to_engine(engine, config)
         if conv_status:
             console.print(f"[dim]{escape(conv_status)}[/dim]")
+        herdr_status.configure(
+            agent="journaler",
+            resume_argv=_herdr_resume,
+            session_id_provider=lambda: (
+                engine.active_conversation.id
+                if engine.active_conversation is not None
+                else None
+            ),
+        )
 
         delegator = build_delegator(
             backend,
@@ -2664,8 +3016,10 @@ def cmd_journaler(args: argparse.Namespace) -> int:
             engine.domain_shift_detector = DomainShiftDetector(skills_map)
 
         from engineering_hub.journaler.task_integrator import build_task_integrator
+        from engineering_hub.journaler.topic_finder import build_topic_finder
 
         task_integrator = build_task_integrator(config, engine, delegator)
+        topic_finder = build_topic_finder(config, engine)
 
         configure_chat_readline(
             config.state_dir,
@@ -2695,6 +3049,7 @@ def cmd_journaler(args: argparse.Namespace) -> int:
         log = logging.getLogger(__name__)
         try:
             while True:
+                herdr_status.report("idle", "waiting for input", agent="journaler")
                 try:
                     user_input = prompt_line("You: ")
                 except (KeyboardInterrupt, EOFError):
@@ -2708,6 +3063,7 @@ def cmd_journaler(args: argparse.Namespace) -> int:
                     continue
                 if user_input.lower() in ("exit", "quit", ":q"):
                     break
+                herdr_status.report("working", "responding", agent="journaler")
                 if user_input.startswith("/"):
                     try:
                         _handle_chat_slash_command(
@@ -2723,6 +3079,7 @@ def cmd_journaler(args: argparse.Namespace) -> int:
                             export_config=config,
                             export_spec=spec,
                             task_integrator=task_integrator,
+                            topic_finder=topic_finder,
                         )
                     except JournalerChatExit:
                         break
@@ -2743,9 +3100,6 @@ def cmd_journaler(args: argparse.Namespace) -> int:
                     from engineering_hub.journaler.chat_router import (
                         route_natural_language_task,
                     )
-                    from engineering_hub.journaler.chat_server import (
-                        _handle_agent_command,
-                    )
 
                     mode = (settings.journaler_default_task_mode or "immediate").lower()
                     if ctx is not None and not engine.focus_is_active():
@@ -2755,8 +3109,8 @@ def cmd_journaler(args: argparse.Namespace) -> int:
                             delegator=delegator,
                             mode=mode,
                             pending_tasks_file=settings.resolved_journaler_pending_tasks_file,
-                            run_agent_command=lambda cmd: _handle_agent_command(
-                                cmd, delegator, ctx, engine=engine
+                            run_agent_command=lambda cmd: _run_interactive_agent_command(
+                                cmd, delegator, ctx, engine, console, settings
                             ),
                         )
                     else:
@@ -2798,7 +3152,6 @@ def cmd_journaler(args: argparse.Namespace) -> int:
 
                 from engineering_hub.journaler.chat_server import (
                     _extract_dispatch,
-                    _handle_agent_command,
                 )
 
                 response, dispatch_cmd = _extract_dispatch(raw_response)
@@ -2815,15 +3168,18 @@ def cmd_journaler(args: argparse.Namespace) -> int:
                     console.print(
                         f"[cyan]Proposed dispatch:[/cyan] {escape(dispatch_cmd)}\n"
                     )
+                    herdr_status.report("blocked", "Run it?", agent="journaler")
                     try:
                         confirm = input("Run it? [y/N]: ").strip().lower()
                     except (KeyboardInterrupt, EOFError):
                         confirm = ""
+                    finally:
+                        herdr_status.report("working", "responding", agent="journaler")
                     if confirm == "y":
                         console.print("[dim]Running agent…[/dim]")
                         try:
-                            agent_result = _handle_agent_command(
-                                dispatch_cmd, delegator, ctx, engine=engine
+                            agent_result = _run_interactive_agent_command(
+                                dispatch_cmd, delegator, ctx, engine, console, settings
                             )
                         except Exception as exc:
                             log.exception("Agent dispatch failed")
@@ -2853,6 +3209,7 @@ def cmd_journaler(args: argparse.Namespace) -> int:
                 )
         except (KeyboardInterrupt, EOFError):
             pass
+        herdr_status.report("idle", "waiting for input", agent="journaler")
         console.print("\n[dim]Chat ended.[/dim]")
         return 0
 
@@ -2867,7 +3224,17 @@ def cmd_journaler(args: argparse.Namespace) -> int:
         )
 
         console.print("[bold]Loading Journaler for TUI mode...[/bold]")
-        backend = build_journaler_mlx_backend(spec)
+        from engineering_hub.agents.mlx_server import offer_start_mlx_server_if_needed
+
+        _herdr_resume = ["engineering-hub", *sys.argv[1:]]
+        herdr_status.configure(agent="journaler", resume_argv=_herdr_resume)
+        offer_start_mlx_server_if_needed(
+            settings,
+            spec.model_path,
+            console=console,
+            state_dir=config.state_dir,
+        )
+        backend = build_journaler_mlx_backend(spec, settings=settings)
         ctx = JournalContext(
             org_roam_dir=config.org_roam_dir,
             journal_dir=config.journal_dir,
@@ -2920,6 +3287,15 @@ def cmd_journaler(args: argparse.Namespace) -> int:
         from engineering_hub.journaler.conversations_config import attach_conversations_to_engine
 
         attach_conversations_to_engine(engine, config)
+        herdr_status.configure(
+            agent="journaler",
+            resume_argv=_herdr_resume,
+            session_id_provider=lambda: (
+                engine.active_conversation.id
+                if engine.active_conversation is not None
+                else None
+            ),
+        )
 
         delegator = build_delegator(
             backend,
@@ -2988,10 +3364,6 @@ def cmd_journaler(args: argparse.Namespace) -> int:
             try:
                 # Build minimal context + engine via generate_briefing_now's bootstrap path
                 from engineering_hub.journaler.context import JournalContext
-                from engineering_hub.journaler.engine import (
-                    ConversationalMLXBackend,
-                    ConversationEngine,
-                )
 
                 ptf = config.pending_tasks_file
                 if ptf is None:
@@ -3011,14 +3383,9 @@ def cmd_journaler(args: argparse.Namespace) -> int:
                     conversation_summary_excerpt_chars=config.conversation_summary_excerpt_chars,
                 )
                 ctx.scan()
-                backend = ConversationalMLXBackend(
-                    model_path=config.model_path,
-                    temp=config.temp,
-                    top_p=config.top_p,
-                    min_p=config.min_p,
-                    repetition_penalty=config.repetition_penalty,
-                    backend=config.mlx_backend,
-                    enable_thinking=config.enable_thinking,
+                backend = build_journaler_mlx_backend(
+                    spec_from_journaler_config(config),
+                    settings=config,
                 )
                 from engineering_hub.journaler.delegator import build_delegator
 
@@ -3143,7 +3510,7 @@ def cmd_journaler(args: argparse.Namespace) -> int:
 
         if strategy == ClearStrategy.SUMMARIZE:
             console.print("[bold]Loading model to compress history before clearing...[/bold]")
-            backend = build_journaler_mlx_backend(spec)
+            backend = build_journaler_mlx_backend(spec, settings=settings)
         else:
             backend = None  # type: ignore[assignment]
 
@@ -3275,7 +3642,7 @@ def cmd_journaler(args: argparse.Namespace) -> int:
 
         try:
 
-            mlx_backend = build_journaler_mlx_backend(spec)
+            mlx_backend = build_journaler_mlx_backend(spec, settings=settings)
             delegator = build_delegator(
                 mlx_backend,
                 anthropic_api_key=api_key,

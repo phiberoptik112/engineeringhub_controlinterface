@@ -10,6 +10,8 @@ from textual.binding import Binding
 from textual.containers import Horizontal, Vertical
 from textual.widgets import ContentSwitcher, Footer, Header
 
+from engineering_hub import herdr_status
+from engineering_hub.journaler.load_slash import parse_load_slash
 from engineering_hub.journaler.tui.widgets.activity_log import ActivityLog
 from engineering_hub.journaler.tui.widgets.browser_panel import BrowserPanel
 from engineering_hub.journaler.tui.widgets.chat_view import ChatView
@@ -110,6 +112,7 @@ class JournalerApp(App):
     def on_mount(self) -> None:
         self._update_status()
         self.query_one(InputBar).focus()
+        herdr_status.report("idle", "waiting for input", agent="journaler")
 
     # ------------------------------------------------------------------
     # Status helpers
@@ -213,14 +216,21 @@ class JournalerApp(App):
     async def _do_chat(self, message: str) -> None:
         chat_view = self.query_one(ChatView)
         activity_log = self.query_one(ActivityLog)
-        try:
-            response = self.engine.chat(message)
-            self.call_from_thread(chat_view.add_assistant_message, response)
-            self.call_from_thread(activity_log.log_chat_response, "ok", response)
-        except Exception as e:
-            self.call_from_thread(chat_view.add_system_message, f"Error: {e}")
-            self.call_from_thread(activity_log.log_operation, "chat", "response", "error", str(e)[:60])
-        self.call_from_thread(self._update_status)
+        with herdr_status.span("working", "responding", agent="journaler"):
+            try:
+                response = self.engine.chat(message)
+                self.call_from_thread(chat_view.add_assistant_message, response)
+                self.call_from_thread(activity_log.log_chat_response, "ok", response)
+            except Exception as e:
+                self.call_from_thread(chat_view.add_system_message, f"Error: {e}")
+                self.call_from_thread(
+                    activity_log.log_operation,
+                    "chat",
+                    "response",
+                    "error",
+                    str(e)[:60],
+                )
+            self.call_from_thread(self._update_status)
 
     # ------------------------------------------------------------------
     # Command execution
@@ -254,34 +264,40 @@ class JournalerApp(App):
         activity_log = self.query_one(ActivityLog)
 
         is_load = cmd == "/load"
-        load_path = parts[1] if is_load and len(parts) >= 2 else ""
+        load_path = ""
+        if is_load:
+            try:
+                load_path = str(parse_load_slash(command_str).path)
+            except ValueError:
+                load_path = parts[1] if len(parts) >= 2 else ""
 
-        try:
-            result = executor.execute(command_str)
-            if result:
-                chat_view.add_system_message(result)
+        with herdr_status.span("working", command_str[:80], agent="journaler"):
+            try:
+                result = executor.execute(command_str)
+                if result:
+                    chat_view.add_system_message(result)
 
-            if is_load and load_path:
-                ok = result and ("loaded" in result.lower() or "chars" in result.lower())
-                activity_log.log_file_load(
-                    load_path,
-                    status="ok" if ok else "warn",
-                    detail=result.splitlines()[0][:60] if result else "",
-                )
-            else:
-                activity_log.log_command(
-                    cmd,
-                    status="ok",
-                    detail=result.splitlines()[0][:60] if result else "",
-                )
+                if is_load and load_path:
+                    ok = result and ("loaded" in result.lower() or "chars" in result.lower())
+                    activity_log.log_file_load(
+                        load_path,
+                        status="ok" if ok else "warn",
+                        detail=result.splitlines()[0][:60] if result else "",
+                    )
+                else:
+                    activity_log.log_command(
+                        cmd,
+                        status="ok",
+                        detail=result.splitlines()[0][:60] if result else "",
+                    )
 
-        except JournalerChatExit:
-            self.exit()
-        except Exception as e:
-            chat_view.add_system_message(f"Error: {e}")
-            activity_log.log_command(cmd, status="error", detail=str(e)[:60])
+            except JournalerChatExit:
+                self.exit()
+            except Exception as e:
+                chat_view.add_system_message(f"Error: {e}")
+                activity_log.log_command(cmd, status="error", detail=str(e)[:60])
 
-        self._update_status()
+            self._update_status()
 
     # ------------------------------------------------------------------
     # Browser open / confirm / cancel

@@ -67,6 +67,26 @@ def browse_org_roam(
         return []
 
 
+def browse_load_files(
+    org_root: Path,
+    extensions: frozenset[str],
+) -> list[Path]:
+    """Choose org-roam or the system, then open the file picker.
+
+    Used by ``/load_browse``. System browse starts at the home directory
+    and can walk up to the filesystem root. Returns selected paths, or
+    an empty list on cancel.
+    """
+    org_root = org_root.expanduser().resolve()
+    if not org_root.is_dir():
+        return []
+
+    try:
+        return curses.wrapper(_browse_load_files_inner, org_root, extensions)
+    except Exception:
+        return []
+
+
 def browse_org_file(root: Path) -> Path | None:
     """Browse org-roam for a single ``.org`` file (for ``/edit_browse``).
 
@@ -156,6 +176,26 @@ def _display_path(path: Path, root: Path) -> str:
         return f"~/{rel}" if str(rel) != "." else "~"
     except ValueError:
         return str(path)
+
+
+def _display_system_path(path: Path) -> str:
+    """Show ``~/…`` under home and an absolute path above it."""
+    home = Path.home().resolve()
+    resolved = path.resolve()
+    try:
+        rel = resolved.relative_to(home)
+    except ValueError:
+        return str(resolved)
+    return "~" if str(rel) == "." else f"~/{rel}"
+
+
+def _clamp_to_floor(path: Path, floor: Path) -> Path:
+    """Keep *path* at or under *floor*."""
+    resolved = path.resolve()
+    floor_resolved = floor.resolve()
+    if resolved == floor_resolved or resolved.is_relative_to(floor_resolved):
+        return resolved
+    return floor_resolved
 
 
 def _file_entry(path: Path, name: str | None = None) -> BrowseEntry:
@@ -248,13 +288,16 @@ def _search_loadable_files(
 
 def _scan_directory(
     path: Path,
-    root: Path,
+    floor: Path,
     extensions: frozenset[str],
 ) -> list[BrowseEntry]:
-    """List directory contents: directories first (sorted), then filtered files (sorted)."""
+    """List directory contents: directories first (sorted), then filtered files (sorted).
+
+    ``../`` is included when *path* is strictly below *floor*.
+    """
     entries: list[BrowseEntry] = []
 
-    if path.resolve() != root.resolve():
+    if path.resolve() != floor.resolve():
         entries.append(_directory_entry(path.parent, "../"))
 
     try:
@@ -305,21 +348,115 @@ def _init_colors() -> None:
 # File browser (used by /load_browse and /edit_browse)
 # ---------------------------------------------------------------------------
 
+_LOAD_SCOPES = (
+    ("org", "Browse org-roam"),
+    ("system", "Browse system"),
+)
+
+
+def _choose_load_scope(stdscr: curses.window) -> str | None:
+    """Pick org-roam or system browse. ``None`` cancels."""
+    _init_colors()
+    curses.curs_set(0)
+    stdscr.keypad(True)
+    cursor = 0
+
+    while True:
+        stdscr.erase()
+        max_y, max_x = stdscr.getmaxyx()
+        header = " Load browse: choose a location"
+        stdscr.attron(curses.color_pair(_CP_HEADER) | curses.A_BOLD)
+        stdscr.addnstr(0, 0, "─" * max_x, max_x)
+        stdscr.addnstr(0, 0, header, max_x - 1)
+        stdscr.attroff(curses.color_pair(_CP_HEADER) | curses.A_BOLD)
+        stdscr.addnstr(1, 0, "─" * max_x, max_x)
+
+        for index, (_key, label) in enumerate(_LOAD_SCOPES):
+            row = 3 + index
+            if row >= max_y - 2:
+                break
+            marker = ">" if index == cursor else " "
+            line = f" {marker} {label}"
+            attr = curses.color_pair(_CP_CURSOR) | curses.A_BOLD if index == cursor else curses.color_pair(_CP_FILE)
+            try:
+                stdscr.addnstr(row, 0, line.ljust(max_x), max_x - 1, attr)
+            except curses.error:
+                pass
+
+        footer = " ↑↓ navigate  Enter select  Esc cancel"
+        footer_y = max_y - 2
+        if footer_y > 3:
+            try:
+                stdscr.addnstr(footer_y, 0, "─" * max_x, max_x)
+                stdscr.attron(curses.color_pair(_CP_FOOTER))
+                stdscr.addnstr(footer_y + 1, 0, footer, max_x - 1)
+                stdscr.attroff(curses.color_pair(_CP_FOOTER))
+            except curses.error:
+                pass
+
+        stdscr.refresh()
+        key = stdscr.getch()
+        if key in (27, ord("q")):
+            return None
+        if key in (curses.KEY_UP, ord("k")) and cursor > 0:
+            cursor -= 1
+        elif key in (curses.KEY_DOWN, ord("j")) and cursor < len(_LOAD_SCOPES) - 1:
+            cursor += 1
+        elif key in (curses.KEY_ENTER, 10, 13):
+            return _LOAD_SCOPES[cursor][0]
+
+
+def _browse_load_files_inner(
+    stdscr: curses.window,
+    org_root: Path,
+    extensions: frozenset[str],
+) -> list[Path]:
+    scope = _choose_load_scope(stdscr)
+    if scope is None:
+        return []
+    if scope == "system":
+        home = Path.home().resolve()
+        if not home.is_dir():
+            return []
+        floor = Path(home.anchor).resolve()
+        return _browse_inner(
+            stdscr,
+            home,
+            extensions,
+            False,
+            None,
+            floor=floor,
+            system_paths=True,
+        )
+    return _browse_inner(
+        stdscr,
+        org_root,
+        extensions,
+        False,
+        Path.home(),
+        floor=org_root,
+    )
+
+
 def _browse_inner(
     stdscr: curses.window,
     root: Path,
     extensions: frozenset[str],
     single_select: bool,
     search_root: Path | None = None,
+    floor: Path | None = None,
+    *,
+    system_paths: bool = False,
 ) -> list[Path]:
     _init_colors()
     curses.curs_set(0)
     stdscr.keypad(True)
 
-    current_dir = root
+    floor_dir = (floor or root).resolve()
+    current_dir = root.resolve()
     cursor = 0
     scroll_offset = 0
-    entries = _scan_directory(current_dir, root, extensions)
+    entries = _scan_directory(current_dir, floor_dir, extensions)
     selected: set[Path] = set()
     search_text = ""
     search_active = False
@@ -342,7 +479,12 @@ def _browse_inner(
                 f"({len(entries)} result{'s' if len(entries) != 1 else ''})"
             )
         else:
-            header_text = f" Browse: {_display_path(current_dir, root)}"
+            shown = (
+                _display_system_path(current_dir)
+                if system_paths
+                else _display_path(current_dir, root)
+            )
+            header_text = f" Browse: {shown}"
         stdscr.attron(curses.color_pair(_CP_HEADER) | curses.A_BOLD)
         stdscr.addnstr(0, 0, "─" * max_x, max_x)
         stdscr.addnstr(0, 0, header_text, max_x - 1)
@@ -447,18 +589,23 @@ def _browse_inner(
             stdscr.attron(curses.color_pair(_CP_FOOTER))
             if single_select:
                 controls = " ↑↓ navigate  Shift+↑↓ fast  Enter select  ← back  Esc cancel"
-            else:
+            elif search_active:
+                controls = " type search  Backspace erase  Enter search  Esc close search"
+            elif search_results_active:
+                controls = (
+                    " ↑↓ navigate results  Space select  Enter load"
+                    "  ← browser  / search  Esc cancel"
+                )
+            elif search_enabled:
                 controls = (
                     " ↑↓ navigate  Shift+↑↓ fast  Enter open/load"
                     "  Space select  / search  ← back  Esc cancel"
                 )
-                if search_active:
-                    controls = " type search  Backspace erase  Enter search  Esc close search"
-                elif search_results_active:
-                    controls = (
-                        " ↑↓ navigate results  Space select  Enter load"
-                        "  ← browser  / search  Esc cancel"
-                    )
+            else:
+                controls = (
+                    " ↑↓ navigate  Shift+↑↓ fast  Enter open/load"
+                    "  Space select  ← back  Esc cancel"
+                )
             try:
                 stdscr.addnstr(footer_y + 1, 0, controls, max_x - 1)
             except curses.error:
@@ -522,27 +669,21 @@ def _browse_inner(
 
         elif key == curses.KEY_LEFT or key == curses.KEY_BACKSPACE or key == 127:
             if search_results_active:
-                entries = _scan_directory(current_dir, root, extensions)
+                entries = _scan_directory(current_dir, floor_dir, extensions)
                 search_results_active = False
                 status_message = ""
                 cursor = 0
                 scroll_offset = 0
-            elif current_dir.resolve() != root.resolve():
-                current_dir = current_dir.parent
-                entries = _scan_directory(current_dir, root, extensions)
+            elif current_dir.resolve() != floor_dir.resolve():
+                current_dir = _clamp_to_floor(current_dir.parent, floor_dir)
+                entries = _scan_directory(current_dir, floor_dir, extensions)
                 cursor = 0
                 scroll_offset = 0
 
         elif key == curses.KEY_RIGHT:
             if entries and entries[cursor].is_dir and not search_results_active:
-                target = entries[cursor].path.resolve()
-                if target.is_relative_to(root) or target == root:
-                    current_dir = target
-                elif entries[cursor].name == "../":
-                    current_dir = entries[cursor].path.resolve()
-                    if not current_dir.is_relative_to(root):
-                        current_dir = root
-                entries = _scan_directory(current_dir, root, extensions)
+                current_dir = _clamp_to_floor(entries[cursor].path, floor_dir)
+                entries = _scan_directory(current_dir, floor_dir, extensions)
                 cursor = 0
                 scroll_offset = 0
 
@@ -570,11 +711,8 @@ def _browse_inner(
             if entry.is_dir:
                 if search_results_active:
                     continue
-                target = entry.path.resolve()
-                if not target.is_relative_to(root):
-                    target = root
-                current_dir = target
-                entries = _scan_directory(current_dir, root, extensions)
+                current_dir = _clamp_to_floor(entry.path, floor_dir)
+                entries = _scan_directory(current_dir, floor_dir, extensions)
                 cursor = 0
                 scroll_offset = 0
             else:

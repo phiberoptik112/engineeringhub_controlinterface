@@ -16,6 +16,24 @@ class CodeProjectError(Exception):
     """Raised when a code project cannot be resolved or is invalid."""
 
 
+class UnknownCodeProjectError(CodeProjectError):
+    """Raised when the requested project id is not in the registry.
+
+    Carries the attempted id and the registered names so chat can offer a
+    recovery picker instead of treating this as a hard failure.
+    """
+
+    def __init__(
+        self, project_id: int | str | None, registered: list[str]
+    ) -> None:
+        self.project_id = project_id
+        self.registered = list(registered)
+        available = ", ".join(self.registered) or "(none configured)"
+        super().__init__(
+            f"Unknown code project '{project_id}'. Registered: {available}"
+        )
+
+
 @dataclass(frozen=True)
 class CodeProject:
     """A registered local git repository the code-engineer can operate on."""
@@ -72,6 +90,10 @@ class CodeProjectRegistry:
         """Return the sorted list of registered project names."""
         return sorted(self._projects)
 
+    def register(self, project: CodeProject) -> None:
+        """Add or replace a project in this in-memory registry."""
+        self._projects[project.name] = project
+
     def resolve(self, project_id: int | str | None) -> CodeProject:
         """Resolve a project id to a validated :class:`CodeProject`.
 
@@ -81,9 +103,6 @@ class CodeProjectRegistry:
         key = str(project_id) if project_id is not None else ""
         project = self._projects.get(key)
         if project is None:
-            available = ", ".join(self.names()) or "(none configured)"
-            raise CodeProjectError(
-                f"Unknown code project '{project_id}'. Registered: {available}"
-            )
+            raise UnknownCodeProjectError(project_id, self.names())
         project.validate()
         return project

@@ -53,11 +53,14 @@ COMMAND_CATALOG: list[CommandEntry] = [
     # File Ops
     CommandEntry("/load", "<path> [-r]", "Load a file or directory into context", "File Ops"),
     CommandEntry("/load_recent", "[N] [--days D] [--list]", "Load most recently created files across the workspace", "File Ops"),
-    CommandEntry("/load_browse", "", "Browse/load files with metadata and home search", "File Ops"),
+    CommandEntry("/load_browse", "", "Choose org-roam or system, then pick files to load", "File Ops"),
     CommandEntry("/edit_browse", "", "Interactive browser to set /edit target", "File Ops"),
     CommandEntry("/find", "<title fragment>", "Search org-roam files by title", "File Ops"),
     # Agent Delegation
-    CommandEntry("/agent", "<type> <description>", "Delegate to an agent persona", "Agent Delegation"),
+    CommandEntry("/agent", "<type> <description> [--project <id>]", "Delegate to an agent persona (code-engineer prompts for project on failure)", "Agent Delegation"),
+    CommandEntry("/project", "", "List registered code-engineer repos", "Agent Delegation"),
+    CommandEntry("/project", "new <name> <path> [--git-init]", "Register an existing directory as a code project", "Agent Delegation"),
+    CommandEntry("/project", "scratch [name]", "Create a scratch git dir for drafting scripts and ideas", "Agent Delegation"),
     CommandEntry(
         "/pipeline",
         'draft-section --section "<section>" [--project <id>] [--backend mlx|claude] [--loop-limit <n>]',
@@ -79,6 +82,12 @@ COMMAND_CATALOG: list[CommandEntry] = [
         "/integrate",
         "[status]",
         "Run the Task-Integrator: interview inline in today's journal, propose agent tasks",
+        "Agent Delegation",
+    ),
+    CommandEntry(
+        "/topics",
+        "[find|status]",
+        "Topic Finder: show taxonomy status or run one classification cycle",
         "Agent Delegation",
     ),
     CommandEntry("/agent_browse", "", "Interactive skill picker for agent delegation", "Agent Delegation"),

@@ -179,12 +179,13 @@ In **`journaler chat`**, **`/export`** uses the same export pipeline as the CLI;
 
 ```
 /load path/to/file.md           Load a single file
+/load "/path/with spaces/file.docx"  Paths with spaces (quotes optional)
 /load path/to/dir/              Load all supported files in a directory
 /load path/to/dir/ -r           Load recursively
 /load_recent                    Load the most recently created files across the workspace (default 5)
 /load_recent 10 --days 7        Load up to 10 files created in the last 7 days
 /load_recent --list             Preview recent files without loading them
-/load_browse                    Interactive file browser (hidden files, size/date columns, / home search)
+/load_browse                    Choose org-roam or system, then pick files (same picker)
 /files                          List currently loaded files (with sizes)
 /files clear                    Remove all loaded files from context
 /focus path/to/draft.md         Focus chat on one technical document only
@@ -210,7 +211,7 @@ In **`journaler chat`**, **`/export`** uses the same export pipeline as the CLI;
 /help                           Show all slash commands
 ```
 
-Inside `/load_browse`, press `/` to search supported files under your home directory, including supported dotfiles and files inside hidden dot folders. Results use the same multi-select controls as the normal org-roam browser.
+`/load_browse` first asks whether to browse org-roam or the system. System browse is the same directory picker, starting at your home folder, and `..` walks up to `/`. Hidden folders and supported dotfiles are listed, with size and date columns. Inside the org-roam browser, `/` still searches supported files under your home directory.
 
 `/load_recent [N] [--days D] [--list]` scans the whole workspace — the org-roam tree, agent `outputs/`, the `.journaler` state directory, `inputs/`, conversation exports, and zettelkasten proposals — ranks files by creation time (`st_birthtime`, falling back to mtime), and auto-loads the top `N` (default `journaler.load_recent_max_files`, 5) using the same per-file budget as `/load`. Pass `--list` to preview the ranked files without loading. Defaults are configurable via `journaler.load_recent_max_files`, `journaler.load_recent_days`, and `journaler.load_recent_roots`.
 
@@ -438,7 +439,8 @@ The Journaler is a persistent daemon that runs a local ~32B model on Apple Silic
 - **Loads agent personas** from `skills/*.yaml`: a concise **skills block** (display name, description, when-to-use, example `/agent` lines) is appended to the system prompt for **both** `journaler start` and **`journaler chat`**. On the daemon, each scheduled org-roam scan refreshes the rolling context snapshot **and re-attaches** that skills block so personas are not dropped mid-run
 - **Uses** `journaler.agent_backend`, optional `journaler.skills_dir`, and optional `journaler.anthropic_api_key` (else `anthropic.api_key` / `ENGINEERING_HUB_ANTHROPIC_API_KEY`) for delegation — same resolution for daemon and interactive chat
 - **Generates** a morning briefing at a configurable time (default 9:00 AM), with concise 2-3 sentence items that emphasize trends across the journal window and an extra **pending-tasks.org** summary when recent queue timestamps appear in that file. Pending/stale/completed tasks are rebuilt from the full journal lookback window (plus recent org-roam project notes) on every scan, with source file/date provenance in briefing context; prose lines like “finished X” can mark tasks complete when `prose_completion_detection` is enabled (default). When `journaler.briefing_append_to_journal` is enabled (default), the report is also upserted under `* Morning Briefing` in today's org journal (`journal.org_journal_dir`, default `~/org-roam/journal/YYYY-MM-DD.org`).
-- **Runs a proactive topic scout** on significant scan ticks (journal / pending-tasks / output changes): one light MLX call writes `topic_hints/YYYY-MM-DD.md` and injects **Topic hints (auto)** into the live system prompt for HTTP chat
+- **Runs a proactive topic scout** only when `journaler.proactive_topic_scout_enabled` is true (default **false**). Topic Finder is the interactive classification path; scout is a one-way MLX dump of conversation starters under `* Topic Hints` after significant scans
+- **Runs Topic Finder** when `journaler.topic_finder_enabled` is true (default false): a slow interview under `* Topic Finder` that asks which new journal content belongs to which theme (`work` / `project` / `life` / `personal` / `meta`). Confirmed topics live in `.journaler/topics.yaml` and `* Topic Map`; they are the only themes injected into live chat and morning briefing context. Heading-frequency heuristics stay as silent seeds — they are not treated as facts
 - **Delegates** scheduled coordination scans through the same `AgentDelegator` as `/agent` (local MLX by default, with corpus/memory when configured)
 - **Responds** to ad-hoc questions via an HTTP chat endpoint on `localhost:18790`
 - **Writes** to daily journals and org-roam nodes via slash commands where intended; **overnight queue** tasks go only to **`pending-tasks.org`** (see **`/tasks`** / **`/queue`**)
@@ -456,7 +458,7 @@ journaler:
   scan_interval_min: 10
   briefing_enabled: true
   briefing_time: "09:00"
-  briefing_append_to_journal: true   # upsert morning/discussion reports into today's org journal
+  briefing_append_to_journal: true   # upsert morning/discussion/topic hints/daily summary into today's org journal
   # scan_org_roam_tree: true        # false = only journal.org_journal_dir + watch_dirs (faster; significance is content-based either way)
   # journal_lookback_days: 30
   # journal_max_files: 30
@@ -512,9 +514,17 @@ journaler:
   # coordination_scan_enabled: false
   # coordination_scan_interval_min: 0    # 0 = disabled; e.g. 240 = every 4h
 
-  # Proactive topic scout — one-shot MLX hint when a scan tick detects journal changes
-  # proactive_topic_scout_enabled: true
+  # Proactive topic scout — off by default; Topic Finder is the interactive path
+  # proactive_topic_scout_enabled: false
   # proactive_topic_scout_max_tokens: 512
+
+  # Topic Finder — slow inline classification of journal themes (opt in)
+  # topic_finder_enabled: false
+  # topic_finder_interval_min: 30
+  # topic_finder_conversation_section: "Topic Finder"
+  # topic_finder_map_section: "Topic Map"
+  # topic_finder_max_questions: 2
+  # topic_finder_max_tokens: 1024
 
   # Background agent work loop (disabled by default)
   # background_work_enabled: false
@@ -582,7 +592,7 @@ journaler:
 
 **Policies**
 
-- `prompt` (default) — when output is incomplete, interactive chat shows a menu: summarize history (`s`), summarize history + partial answer (`S`), continue same turn (`c`), continue as a follow-up turn (`f`), or stop (Enter).
+- `prompt` (default) — when output is incomplete, interactive chat shows a numbered menu: summarize history (`1`), summarize history + partial answer (`2`), continue same turn (`3`), continue as a follow-up turn (`4`), or stop (Enter). Letter shortcuts `s`/`S`/`c`/`f` still work if typed.
 - `auto_continue` — automatically continues across additional passes until complete or `max_continuation_passes` is hit.
 - `auto_summarize` — compresses context (per `summarize_scope_default`) and retries.
 - `stop` — keeps the partial output with a one-line notice.
@@ -698,12 +708,12 @@ The Journaler runs all day, and a 32B model's context window fills up over hours
 | **Compression** | Window ≥ 70% full | Asks the model to summarize earlier turns into a ~200-word paragraph; replaces them with a single preserved system message |
 | **Emergency trim** | Window ≥ 90% after compression | Force-drops to the last 3 turns |
 | **Topic-aware clear** | Topic shift detected (3 consecutive on-topic messages) | Archives the old topic, starts fresh with the new one |
-| **End-of-day reset** | Scheduled (`end_of_day_time`, default 15:30) or `/summarize` on demand | Compresses the full day, saves to `daily_summaries/YYYY-MM-DD.md`, resets history |
+| **End-of-day reset** | Scheduled (`end_of_day_time`, default 15:30) or `/summarize` on demand | Compresses the full day, saves to `daily_summaries/YYYY-MM-DD.md`, upserts under `* Daily Summary` in today's org journal when `briefing_append_to_journal` is enabled, resets history |
 | **Manual clear** | `/clear` command | User-controlled: soft, compress-then-clear, or full reset |
 
 ### Daily Summary Context Loop
 
-Daily summaries are generated automatically at `end_of_day_time` (default **15:30**, configurable) and feed back into every future session through two complementary paths. You can also trigger a summary at any time:
+Daily summaries are generated automatically at `end_of_day_time` (default **15:30**, configurable) and feed back into every future session through two complementary paths. When `briefing_append_to_journal` is enabled (default), the summary is also upserted under `* Daily Summary` in today's org journal. You can also trigger a summary at any time:
 
 - **Inside `journaler chat`:** type `/summarize` — generates the summary immediately from the current session's history and archives it.
 - **From the terminal:** `engineering-hub journaler summarize` — reads today's turns from `conversation.jsonl`, generates the summary, and writes it without needing an active chat session.
@@ -733,7 +743,7 @@ If `org_link_on_relation: true` (default), a cross-reference link is automatical
 
 **Morning briefing — Continuing Threads**
 
-The morning briefing gains a `### Continuing Threads` section: recurring topics from the org scan are cross-referenced against the memory database, surfacing past conversations that overlap with today's themes.
+The morning briefing gains a `### Continuing Threads` section: **confirmed** Topic Finder themes from `.journaler/topics.yaml` are cross-referenced against the memory database, surfacing past conversations that overlap with today's classified topics (not unlabeled heading-frequency heuristics).
 
 > **Prerequisite:** The reactive path and briefing threads require `MemoryService` (Ollama running locally) and `capture_daily_to_memory: true` (now the default). The proactive file-based path works without embeddings.
 
@@ -831,7 +841,7 @@ While in `engineering-hub journaler chat`, any input starting with `/` is handle
 | `/clear` | Soft clear: archive conversation history, keep context snapshot |
 | `/clear --summarize` | Compress history into a summary, then clear |
 | `/clear --hard` | Full reset: clear conversation and wipe scan state |
-| `/summarize` | Generate today's daily summary now, write it to `daily_summaries/YYYY-MM-DD.md`, and archive history |
+| `/summarize` | Generate today's daily summary now, write it to `daily_summaries/YYYY-MM-DD.md` (and upsert under `* Daily Summary` in today's org journal when `briefing_append_to_journal` is enabled), and archive history |
 | `/status` | Show context pressure, utilization %, turn count, and current topic |
 | `/budget` | Show full token budget breakdown (system prompt, snapshot, history, available) |
 | `/topic` | Show the currently detected conversation topic |
@@ -856,10 +866,10 @@ While in `engineering-hub journaler chat`, any input starting with `/` is handle
 
 | Command | Description |
 | --- | --- |
-| `/load <path>` | Load a file or directory into the current conversation context |
+| `/load <path>` | Load a file or directory into the current conversation context (quote paths with spaces) |
 | `/load <path> -r` | Load a directory recursively |
 | `/load_recent [N] [--days D] [--list]` | Load the most recently created files across the workspace (default 5); `--list` previews without loading |
-| `/load_browse` | Interactive fullscreen file browser for org-roam — arrow keys to navigate, Space to multi-select, Enter to load |
+| `/load_browse` | Choose org-roam or system, then the same fullscreen picker — arrows to navigate, Space to multi-select, Enter to load. System browse starts at home and can walk up to `/` |
 | `/files` | List all files currently loaded, with character counts |
 | `/files clear` | Remove all loaded files from context |
 
@@ -889,7 +899,10 @@ While in `engineering-hub journaler chat`, any input starting with `/` is handle
 
 | Command | Description |
 | --- | --- |
-| `/agent <type> <desc> [--project <id>] [--backend mlx\|claude]` | Delegate a task to a named agent and get the result inline. Types: `research`, `technical-writer`, `standards-checker`, `technical-reviewer`, `weekly-reviewer`, `latex-writer`, `zettelkasten-curator`, `rental-scout`, `blender`, `horn-iterator` |
+| `/agent <type> <desc> [--project <id>] [--backend mlx\|claude]` | Delegate a task to a named agent and get the result inline. Types: `research`, `technical-writer`, `standards-checker`, `technical-reviewer`, `weekly-reviewer`, `latex-writer`, `code-engineer`, `zettelkasten-curator`, `rental-scout`, `blender`, `horn-iterator`. Interactive chat prompts for a `code_projects` id when `code-engineer` is missing `--project` (`n` = new repo, `s` = scratch). |
+| `/project` / `/project list` | List registered code-engineer repositories |
+| `/project new <name> <path> [--git-init]` | Register an existing directory as a `code_projects` id |
+| `/project scratch [name]` | Create a git scratch dir under `{workspace}/scratch/` for drafting scripts and ideas |
 | `/horn [sweep\|defaults] [--export csv\|org]` | Run the parametric horn sweep or show LVT defaults (local compute, no LLM) |
 | `/history <query>` | Retrieve matching excerpts from prior Journaler chat logs (`conversation.jsonl`) and daily summaries |
 | `/history --agent <type> [--backend mlx\|claude] <query>` | Dispatch retrieved prior-chat excerpts to a named agent for review, synthesis, or extraction |
@@ -897,6 +910,7 @@ While in `engineering-hub journaler chat`, any input starting with `/` is handle
 | `/agent_browse` | Interactive skill picker — arrow keys to browse agents, Enter to select, then type a task description |
 | `/skills` | List all available agent delegation skills with descriptions and examples |
 | `/integrate` | Run a Task-Integrator cycle now: interview inline in today's journal and propose approval-gated `@agent:` tasks; `/integrate status` shows awaiting/proposed/queued counts |
+| `/topics` | Show Topic Finder status (pending interviews + confirmed taxonomy count); `/topics find` runs one classification cycle |
 | `/tasks` | Show session queue proposals, or use `/tasks confirm`, `/tasks commit`, `/tasks reject N`, `/tasks edit N <text>`, `/tasks clear`, `/tasks rollback [N \| --all]` |
 | `/queue <description>` | Shorthand to propose one overnight task (defaults agent to `research` until you edit/confirm); then `/tasks confirm` and `/tasks commit` |
 
@@ -983,9 +997,9 @@ curl -X POST http://localhost:18790/chat \
 
 Tasks added with `/task` use the `- [ ] @agent:` format understood by the Orchestrator, so they will be picked up and dispatched automatically. **`/tasks commit`** writes confirmed proposals to **`pending-tasks.org`** (path: `journaler.pending_tasks_file`, default **`workspace_dir/.journaler/pending-tasks.org`**), which the Orchestrator also scans in org mode. `/agent` runs immediately and returns output in the chat turn.
 
-With **`journaler.default_task_mode: immediate`** (default), ordinary messages that describe agent work may be **classified** and **delegated inline** (no `/agent` prefix) unless you use explicit **queue** language (“run later”, “queue for tonight”, …) or **`/queue`**. With **`default_task_mode: propose`**, that auto-path is off; the model uses **`DISPATCH:`** lines and you confirm before the agent runs (interactive chat prompts **Run it? [y/N]**; HTTP `/chat` still auto-runs a `DISPATCH` after the model responds, as before).
+With **`journaler.default_task_mode: immediate`** (default), ordinary messages that describe agent work may be **classified** and **delegated inline** (no `/agent` prefix) unless you use explicit **queue** language (“run later”, “queue for tonight”, …) or **`/queue`**. With **`default_task_mode: propose`**, that auto-path is off; the model uses **`DISPATCH:`** lines and you confirm before the agent runs (interactive chat prompts **Run it? [y/N]**; HTTP `/chat` still auto-runs a `DISPATCH` after the model responds, as before). If **`code-engineer`** runs without a valid `--project` (a `code_projects` key), interactive **`journaler chat`** prompts you to pick a registered repo, type **`n`** to register a directory, or **`s`** to create a scratch git workspace under `{workspace}/scratch/`, then retries. HTTP `/chat` and the TUI accept **`/project new`** / **`/project scratch`** with arguments instead of blocking on stdin. Chat-created repos are saved to **`code_projects.local.yaml`** beside `config.yaml`.
 
-**`/model`** and **`/model_browse`** in interactive chat reload the MLX weights but **keep the delegator’s adapter in sync**, so `/agent --backend mlx` continues to use the active checkpoint (same behavior as HTTP `/chat` for `/model`). **`/export`**, **`/open`**, **`/edit`**, bare **`/convo`** (picker), and the **`/load_browse`** / **`/agent_browse`** / **`/edit_browse`** / **`/model_browse`** TUIs are in interactive **`journaler chat`** and **`journaler tui`**; the HTTP endpoint handles **`/model`**, **`/agent`**, **`/convo`** (text subcommands only, no picker), **`/tasks`**, **`/queue`**, **`/timesheet`**, and **`/skills`**. **`/convo`** switches named conversations with per-convo JSONL history; loaded files reset on switch unless you **`/convo restore-files`**. **`/history`** searches prior chat excerpts; **`/convo`** switches the active session.
+**`/model`** and **`/model_browse`** in interactive chat reload the MLX weights but **keep the delegator’s adapter in sync**, so `/agent --backend mlx` continues to use the active checkpoint (same behavior as HTTP `/chat` for `/model`). **`/export`**, **`/open`**, **`/edit`**, bare **`/convo`** (picker), and the **`/load_browse`** / **`/agent_browse`** / **`/edit_browse`** / **`/model_browse`** TUIs are in interactive **`journaler chat`** and **`journaler tui`**; the HTTP endpoint handles **`/model`**, **`/agent`**, **`/project`**, **`/convo`** (text subcommands only, no picker), **`/tasks`**, **`/queue`**, **`/timesheet`**, and **`/skills`**. **`/convo`** switches named conversations with per-convo JSONL history; loaded files reset on switch unless you **`/convo restore-files`**. **`/history`** searches prior chat excerpts; **`/convo`** switches the active session.
 
 To persist files for long-term retrieval across sessions, use `engineering-hub load` instead (see [Load Files into Context](#6-load-files-into-context)).
 
@@ -1008,9 +1022,9 @@ The Journaler can delegate tasks directly to any named agent personality and ret
 
 | Argument | Description |
 | --- | --- |
-| `<type>` | Agent personality: `research`, `technical-writer`, `standards-checker`, `technical-reviewer`, `weekly-reviewer` |
+| `<type>` | Agent personality: `research`, `technical-writer`, `standards-checker`, `technical-reviewer`, `weekly-reviewer`, `code-engineer`, … (`/skills` for the live list) |
 | `<description>` | Free-text task description |
-| `--project <id>` | Optional Django project ID (stored on the task; does **not** load Orchestrator-style Django + PDF corpus into the delegated prompt — use journal `@agent:` + `[[django://project/id]]` for that) |
+| `--project <id>` | Optional Django project ID for most agents (stored on the task; does **not** load Orchestrator-style Django + PDF corpus into the delegated prompt — use journal `@agent:` + `[[django://project/id]]` for that). **Required** for `code-engineer`: a key from `code_projects` (the local repo to edit). Interactive chat prompts to pick one, register a new directory (`n`), or create a scratch workspace (`s`) if it is missing or unknown. |
 | `--backend mlx` | Use the local MLX model (reuses the Journaler's loaded model — no extra RAM) |
 | `--backend claude` | Use the Claude API (requires `journaler.anthropic_api_key` or global `anthropic.api_key` / env) |
 | `--web` | Query the configured local web search provider (SearXNG by default) and inject bounded results into the delegated prompt |
@@ -1111,6 +1125,17 @@ Output: `.tex` file under `outputs/latex/`. Accepts `--style`, `--template`, `--
 
 ---
 
+**`code-engineer`** — Delegate software changes to the Pi coding agent in an isolated git worktree of a registered local repository. **Requires** `--project <name>` matching a `code_projects` key in config. Interactive `journaler chat` prompts you to pick a registered repo, type **`n`** to register an existing directory (optionally `git init`), or **`s`** to create a scratch git workspace under `{workspace}/scratch/` when the project label is missing or unknown. HTTP `/chat` and the TUI use `/project new <name> <path> [--git-init]` and `/project scratch [name]`. New ids are saved to `code_projects.local.yaml` beside `config.yaml` (merged on load). Output: review branch + unified diff artifact under `outputs/code/` — never merged to the default branch.
+
+```text
+/agent code-engineer add retry with backoff to the API client --project engineering-hub
+/agent code-engineer fix the failing test in tests/test_parser.py --project myrepo
+/project scratch latex-office-template
+/project new myrepo ~/dev/myrepo --git-init
+```
+
+---
+
 **`panning-for-gold`** — Mine a meeting transcript, brainstorm session, or raw notes for actionable ideas, evaluations, and PKM captures.
 Output: gold-found markdown with ACT NOW / RESEARCH MORE / PARK IT / KILL IT triage.
 
@@ -1172,14 +1197,14 @@ See [Bay Area Rental Scout](#bay-area-rental-scout) for setup, configuration, MC
 
 ---
 
-**`blender`** — Inspect and visualize acoustic scenes in a live Blender session via MCP (room geometry, SPL colormaps, receiver markers). Aliases: `3d`, `blender-mcp`. **Tool-use agent** — requires structured tool calling; use `--backend claude` when Journaler default is MLX (see [Blender MCP](#blender-mcp)).
+**`blender`** — Inspect and visualize acoustic scenes in a live Blender 5.1+ session via Lab MCP (room geometry, SPL colormaps, receiver markers). Aliases: `3d`, `blender-mcp`. **Tool-use agent** — requires structured tool calling; prefer `--backend mlx` with `mlx_server.enabled` (or `--backend claude`). See [Blender MCP](#blender-mcp).
 
 Check connectivity without delegating: `/blender status`.
 
 ```text
 /blender status
-/agent blender --backend claude summarize the current scene and list receiver empties
-/agent 3d --backend claude apply a viridis SPL colormap to the wall mesh collection
+/agent blender --backend mlx summarize the current scene and list receiver empties
+/agent 3d --backend mlx apply a viridis SPL colormap to the wall mesh collection
 /agent blender-mcp check MCP tools before editing materials on the room shell
 ```
 
@@ -1389,6 +1414,12 @@ journaler:
     - "Pending Agent Tasks"
     - "Timesheet"
     - "Journaler Cross-References"
+    - "Morning Briefing"
+    - "Discussion Briefing"
+    - "Daily Summary"
+    - "Topic Hints"
+    - "Topic Finder"
+    - "Topic Map"
   task_integrator_max_questions: 3           # interview questions per topic
   task_integrator_weekdays_only: true        # only queue approved tasks Mon-Fri
   task_integrator_max_tokens: 1024           # model budget per interview/resolution call
@@ -1474,6 +1505,48 @@ Tick a box to approve; approved tasks are queued to * Overnight Agent Tasks.
 ```
 
 From here the existing [Orchestrator pipeline](#orchestrator-task-driven-agents) picks up the `@agent:` line and dispatches it like any other overnight task — the unticked proposal stays a proposal until you approve it.
+
+### Topic Finder (interactive taxonomy)
+
+Topic Finder is a slow, journal-native conversation that classifies new notes so later briefings and chat do not mix life events (moving, family) with client projects. It is a sibling of the Task-Integrator: same append-only `* Heading` + `:CONV_ID:` + reply-marker protocol, different job.
+
+Heading-frequency clustering still runs in the scanner, but those strings are **silent seeds** only. They are no longer injected as `Cross-Journal Content Trends`. The model may ask about a candidate; it must not treat it as a confirmed theme.
+
+Confirmed topics persist in `.journaler/topics.yaml` across days. A new daily note that continues an already-classified theme (matching the topic name, alias, or a prior attached heading) is attached to that theme without re-asking its kind. Today's `* Topic Map` is seeded from the YAML even when nothing new is confirmed. An unanswered Topic Finder thread from a prior day blocks a restart interview so the same disambiguation is not asked again.
+
+#### How it works
+
+1. **Intake** -- Each cycle reads today's daily note minus agent-managed sections, plus unlabeled heuristic seeds. At most **one** interview is open at a time (default interval 30 minutes, max 2 questions).
+2. **Interview** -- Questions go under `* Topic Finder`, anchored by `:CONV_ID:`, with `Reply (type your answer below this line):`. The prompt forces kind (`work` / `project` / `life` / `personal` / `meta`) and an explicit "unrelated / coincidental timing" option. Same-day proximity is not relatedness.
+3. **Confirm** -- Your inline reply updates `.journaler/topics.yaml` and upserts `* Topic Map` (tags + drawers). `parent` / `related` are written only when the reply endorses those links.
+4. **Context** -- Live chat and the morning briefing inject **Confirmed Topics** from the YAML file. Continuing Threads memory search uses confirmed names, not raw heading frequency.
+
+#### Running it
+
+- **Daemon:** set `topic_finder_enabled: true`; cycles run every `topic_finder_interval_min` minutes.
+- **On demand:** `/topics` (status) or `/topics find` (one cycle) in `journaler chat`, the TUI, or HTTP `POST /chat`.
+
+#### Configuration
+
+```yaml
+journaler:
+  topic_finder_enabled: true
+  topic_finder_interval_min: 30
+  topic_finder_conversation_section: "Topic Finder"
+  topic_finder_map_section: "Topic Map"
+  topic_finder_max_questions: 2
+  topic_finder_max_tokens: 1024
+```
+
+Proactive topic scout (`proactive_topic_scout_enabled`) defaults to **false** so it does not duplicate Finder questions under `* Topic Hints`.
+
+#### Commands
+
+| Command | Where | Description |
+| --- | --- | --- |
+| `/topics` | `journaler chat`, `journaler tui`, HTTP `POST /chat` | Show pending interviews and confirmed taxonomy count |
+| `/topics find` | same | Run one cycle (resolve a reply if present, else ask about one new heading/seed) |
+| `/topics status` | same | Same as bare `/topics` |
 
 ### LaTeX Writer Agent
 
@@ -1669,7 +1742,9 @@ The Journaler writes to `<workspace_dir>/.journaler/`:
 ├── context_cache.json   # Compressed rolling context snapshot
 ├── conversation.jsonl   # Full chat history log (all turns, including archived/compressed)
 ├── briefings/           # Generated morning briefings (YYYY-MM-DD.md)
-├── topic_hints/         # Auto-generated conversation starters after significant scans
+├── topic_hints/         # Auto-generated conversation starters after significant scans (scout; off by default)
+├── topics.yaml          # Durable Topic Finder taxonomy (user-confirmed themes)
+├── topic_finder/        # Per-day Topic Finder interview state (YYYY-MM-DD.json)
 ├── daily_summaries/     # End-of-day conversation summaries (YYYY-MM-DD.md)
 ├── background_queue/    # Daily JSON task queues extracted from briefings (YYYY-MM-DD.json)
 ├── agent_work_status/   # Daily background agent work status (YYYY-MM-DD.md)
@@ -1988,53 +2063,111 @@ Org tasks written by `rental_add_journal_task` use the format:
 
 ## Blender MCP
 
-Engineering Hub connects to a **running Blender session** with an MCP addon (for example [dcc-mcp-blender](https://github.com/dcc-mcp/dcc-mcp-blender) at `http://127.0.0.1:8765/mcp`). Hub does not start Blender — it calls the addon's HTTP MCP endpoint from Journaler agents and optionally proxies those tools through `engineering-hub mcp-server`.
+Engineering Hub connects to a **running Blender 5.1+ session** with the [Blender Lab MCP](https://www.blender.org/lab/mcp-server/) add-on (TCP bridge at `127.0.0.1:9876` by default). Hub does not start Blender — it sends null-byte-delimited JSON execute requests from Journaler agents and exposes the same tools through `engineering-hub mcp-server`.
 
 ```text
 ┌─────────────────────┐     ┌──────────────────────────────┐     ┌─────────────────────┐
-│ journaler chat      │────▶│ engineering_hub.blender      │────▶│ Blender + MCP addon │
-│ /agent blender      │     │ .service (health, list, call)│     │ (HTTP /mcp)         │
+│ journaler chat      │────▶│ engineering_hub.blender      │────▶│ Blender + Lab MCP   │
+│ /agent blender      │     │ .service (health, execute)   │     │ (TCP :9876)         │
 │ /blender status     │     └──────────────────────────────┘     └─────────────────────┘
 └─────────────────────┘
 ```
 
 ### Prerequisites
 
-1. Install and enable an MCP addon inside Blender (dcc-mcp-blender, blender-mcp, etc.).
-2. Start the MCP server from the addon (note the URL — default for dcc-mcp-blender is `http://127.0.0.1:8765/mcp`).
-3. Enable integration in `config.yaml`:
+1. Install and enable the Lab MCP add-on in Blender 5.1+ (Extensions → Blender Lab / MCP).
+2. Start the MCP server from the add-on preferences (or leave Auto Start on). Default: `127.0.0.1:9876`.
+3. Enable integration in `config.yaml` (defaults are already Lab MCP):
 
 ```yaml
 blender:
   enabled: true
-  mcp_url: "http://127.0.0.1:8765/mcp"
-  # Optional auth: ENGINEERING_HUB_BLENDER_AUTH_TOKEN env var
-  tool_denylist: ["run_python_script"]
+  host: "127.0.0.1"
+  port: 9876
+  connect_timeout_s: 10
 ```
 
-**Security:** Blender MCP can execute generated Python in your open `.blend` file. Use tool denylists, work on backed-up files, and confirm destructive operations.
+**Security:** Lab MCP executes generated Python in your open `.blend` file. Work on backed-up files and confirm destructive operations. Legacy dcc-mcp keys (`mcp_url`, `tool_denylist`, …) are ignored if present.
 
 ### Agent tools (via `/agent blender`)
 
 | Tool | Purpose |
 | --- | --- |
-| `blender_health` | Connection check and filtered tool count |
-| `blender_list_tools` | Discover remote MCP tool names/schemas |
-| `blender_call_tool` | Invoke any allowed remote tool by name |
+| `blender_health` | TCP connection check and Blender version |
+| `blender_list_tools` | Fixed Hub catalog (Lab has no remote tool list) |
+| `blender_execute` | Run `bpy` Python that assigns a dict to `result` |
 
-**Backend note:** `@blender` is a tool-use agent. With Journaler default `agent_backend: "mlx"`, delegation falls back to single-shot text without real tool calls. Prefer:
+**Backend note:** `@blender` is a tool-use agent and needs structured tool calling.
+
+**Local (recommended on Apple Silicon):** `mlx_server.enabled` defaults to true. Interactive Journaler prompts to start `mlx_lm.server` when it is down; you can also run it yourself so chat and `/agent` share an OpenAI-compatible endpoint with real `tool_calls`:
+
+```yaml
+mlx_server:
+  enabled: true
+  base_url: "http://127.0.0.1:8081/v1"   # not 8080 (SearXNG default)
+```
+
+```bash
+mlx_lm.server --model mlx-community/Qwen3-30B-A3B-Instruct-2507-4bit \
+  --host 127.0.0.1 --port 8081 --max-tokens 4096
+```
 
 ```text
 /blender status
-/agent blender --backend claude summarize the current scene and list mesh objects
-/agent blender --backend auto create a 6x4x2.7m room box named ConferenceRoom_A
+/agent blender --backend mlx summarize the current scene and list mesh objects
+/agent blender --backend mlx create a 6x4x2.7m room box named ConferenceRoom_A
 ```
 
-Natural-language routing to `@blender` (when not in propose mode) also appends `--backend claude` automatically.
+Use a **tool-capable** instruct checkpoint; in-process MLX (`mlx_server.enabled: false`) cannot drive Blender tools. Claude remains available via `--backend claude` / `auto`.
 
-### MCP proxy (optional)
+### Running under Herdr
 
-When `blender.enabled: true`, `engineering-hub mcp-server` mounts a live proxy under the `blender_` namespace so Cursor can use memory + rental + Blender tools from one config. If Blender is offline, proxy mounting may add latency to other hub MCP operations — you can also connect Cursor directly to the Blender addon URL instead.
+Herdr can hold the inference server, the orchestrator, and Journaler in one space. When a process is started inside a Herdr pane (`HERDR_ENV=1`), Journaler chat, the TUI, and `engineering-hub start` report `idle`, `working`, and `blocked` with `herdr pane report-agent`. Outside Herdr the same commands behave as before.
+
+The Herdr TUI and the desktop app each keep their own server, so build the space in the one you have open. Start each process as the shell of its own pane. A pane wrapped in tmux cannot report status. Herdr's server keeps the processes running after the UI detaches.
+
+```bash
+# pane: mlx  — Journaler and the orchestrator attach when mlx_server.enabled is true
+source .venv/bin/activate
+mlx_lm.server --model mlx-community/Qwen3-30B-A3B-Instruct-2507-4bit \
+  --host 127.0.0.1 --port 8081 --max-tokens 4096
+
+# pane: orchestrator
+source .venv/bin/activate
+engineering-hub start
+
+# pane: journaler
+source .venv/bin/activate
+engineering-hub journaler chat
+# or: engineering-hub journaler tui
+```
+
+`code-engineer` runs Pi as a subprocess of the Journaler pane (`pi --mode json`), so that pane stays `working` for the whole run. Interactive Pi in its own pane reports status through OSC 7501 on its own. The Journaler daemon (`engineering-hub journaler start`) does not report Herdr status.
+
+### Manual validation prompts
+
+Fixture: open a `.blend` with a closed mesh named `TestSolid` (e.g. 2×1×0.5 m box, scale applied).
+
+```text
+/blender status
+/agent blender --backend mlx check Lab MCP connectivity then list mesh objects
+/agent blender --backend mlx summarize the current scene; list mesh objects
+/agent blender --backend mlx report world location, rotation (Euler degrees), and scale of TestSolid
+/agent blender --backend mlx rotate TestSolid by 90 degrees around Z, then re-read orientation
+/agent blender --backend mlx estimate AABB volume of TestSolid in m³; show bbox dimensions
+/agent blender --backend mlx compute exact closed-mesh volume of TestSolid via bpy
+/agent blender --backend mlx list modifiers and poly count on TestSolid
+/agent blender --backend mlx add Subdivision Surface levels=2 to TestSolid; do not apply; list modifiers
+/agent blender --backend mlx add Bevel (segments=3, width=0.02m); report modifier stack
+```
+
+**Volume note:** Use `blender_execute` with `bpy` (e.g. object `bound_box` for AABB, or mesh volume helpers when available). There is no separate remote volume tool.
+
+### MCP tools (optional)
+
+When `blender.enabled: true`, `engineering-hub mcp-server` mounts Lab MCP wrappers under the `blender_` namespace (`blender_health`, `blender_list_tools`, `blender_execute`) so Cursor can use memory + rental + Blender tools from one config. Blender must be running with Lab MCP listening for execute calls to succeed.
+
+## Bay Area Rental Scout (continued)
 
 ### Run the pipeline directly (without Hub)
 
@@ -2150,7 +2283,7 @@ Two toolsets are served from one process:
 
 - **engineering-brain memory tools** — `search_brain`, `browse_recent`, `capture_note`, `get_stats`
 - **Rental Scout tools** (mounted under the `rental_` namespace) — `rental_get_criteria`, `rental_update_criteria`, `rental_run_scan`, `rental_get_top_matches`, `rental_get_listing_stats`, `rental_clear_seen_listings`, `rental_add_journal_task`, `rental_format_digest_for_org`
-- **Blender MCP proxy** (when `blender.enabled: true`, mounted under the `blender_` namespace) — remote addon tools; requires Blender running. See [Blender MCP](#blender-mcp).
+- **Blender Lab MCP tools** (when `blender.enabled: true`, mounted under the `blender_` namespace) — `blender_health`, `blender_list_tools`, `blender_execute`; requires Blender 5.1+ with Lab MCP listening. See [Blender MCP](#blender-mcp).
 
 The rental tools operate on the workspace configured by `rental_scout.workspace_dir` (criteria.yaml, seen_listings.db, latest_digest.json). `rental_run_scan` shells out to the rental-scout pipeline's `main.py` using the workspace `.venv` Python when available. See [Bay Area Rental Scout](#bay-area-rental-scout) for full setup and sample commands.
 
@@ -2224,7 +2357,7 @@ See [config/config.example.yaml](config/config.example.yaml) for all available o
 - `journaler.roam_task_lookback_days` / `journaler.roam_task_max_files` - Include checkboxes from recently modified org-roam project notes in the task registry (defaults: 14 / 30)
 - `journaler.prose_completion_detection` - Treat journal prose (“finished X”, “X complete”) as task resolution when the checkbox is still open (default: true)
 - `journaler.conversation_lookback_days` - Number of past daily conversation summaries included in the proactive context snapshot every tick (default: 7; independent of `journal_lookback_days`)
-- `journaler.proactive_topic_scout_enabled` - Run a one-shot MLX topic scout when a scan tick detects significant journal / queue / output changes (default: true)
+- `journaler.proactive_topic_scout_enabled` - Run a one-shot MLX topic scout when a scan tick detects significant journal / queue / output changes (default: **false**; Topic Finder is the interactive path)
 - `journaler.proactive_topic_scout_max_tokens` - Generation budget for the topic scout (default: 512)
 - `journaler.background_work_enabled` - Enable background agent work loop that extracts tasks from briefings and delegates them (default: false)
 - `journaler.background_work_interval_min` - Interval in minutes between background work loop ticks (default: 60)
@@ -2240,6 +2373,12 @@ See [config/config.example.yaml](config/config.example.yaml) for all available o
 - `journaler.task_integrator_max_questions` - Maximum interview questions per topic (default: 3)
 - `journaler.task_integrator_weekdays_only` - Only queue approved tasks Mon-Fri (default: true)
 - `journaler.task_integrator_max_tokens` - Max tokens for Task-Integrator interview/resolution model calls (default: 1024)
+- `journaler.topic_finder_enabled` - Enable the slow Topic Finder classification loop over the daily journal (default: false)
+- `journaler.topic_finder_interval_min` - Minutes between Topic Finder cycles in the daemon (default: 30)
+- `journaler.topic_finder_conversation_section` - Daily-journal heading for classification questions (default: "Topic Finder")
+- `journaler.topic_finder_map_section` - Daily-journal heading for the upserted confirmed-topic map (default: "Topic Map")
+- `journaler.topic_finder_max_questions` - Maximum interview questions per cycle (default: 2)
+- `journaler.topic_finder_max_tokens` - Max tokens for Topic Finder interview/resolution model calls (default: 1024)
 - `journaler.org_link_on_relation` - When true, write a cross-reference link into today's journal whenever a related past conversation is detected via semantic search (default: true). Links target the related day's org journal, with fallback to `.journaler/daily_summaries/YYYY-MM-DD.md`. Excerpt length is controlled by `context_management.org_link_excerpt_chars` (default: 400).
 - `journaler.model_profile` - Name of the active entry in `journaler.models` (when the map is non-empty)
 - `journaler.models` - Optional map of named MLX profiles (`model_path`, `model_context_window`, sampling, `mlx_backend`, `enable_thinking`, `max_thinking_tokens`)
@@ -2251,18 +2390,15 @@ See [config/config.example.yaml](config/config.example.yaml) for all available o
 - `memory.*` - Vector memory settings (enabled, search_k, threshold)
 - `rental_scout.workspace_dir` - Rental Scout workspace holding the pipeline and its artifacts (default: `~/dev/rental_scout`; used by `/agent rental-scout` and the `rental_` MCP tools)
 - `rental_scout.python_path` - Python interpreter for `rental_run_scan` subprocesses (default: auto-detect `{workspace_dir}/.venv/bin/python`, else current interpreter)
-- `blender.enabled` - Enable Blender MCP client for `/agent blender`, `/blender status`, and optional MCP proxy (default: false)
-- `blender.mcp_url` - HTTP MCP endpoint for the Blender addon (default: `http://127.0.0.1:8765/mcp`)
-- `blender.auth_token` / `ENGINEERING_HUB_BLENDER_AUTH_TOKEN` - Optional bearer token for authenticated Blender MCP endpoints
-- `blender.tool_denylist` - Remote tool names blocked from agent invocation (default includes `run_python_script`)
-- `blender.tool_allowlist` - When set, only listed remote tools may be invoked
-- `blender.enabled` - Enable Blender MCP client integration and optional MCP proxy (default: false)
-- `blender.mcp_url` - HTTP MCP endpoint for the Blender addon (default: `http://127.0.0.1:8765/mcp`)
-- `blender.auth_token` - Optional bearer token for Blender MCP (`ENGINEERING_HUB_BLENDER_AUTH_TOKEN` env var)
-- `blender.connect_timeout_s` - Connection timeout in seconds (default: 10)
-- `blender.tools_cache_ttl_s` - Seconds to cache remote tool listings (default: 60)
-- `blender.tool_allowlist` - When set, only these remote tool names may be invoked
-- `blender.tool_denylist` - Remote tool names blocked from agent invocation (default includes `run_python_script`)
+- `blender.enabled` - Enable Blender Lab MCP client for `/agent blender`, `/blender status`, and MCP tools (default: true)
+- `blender.host` - Lab MCP TCP host (default: `127.0.0.1`)
+- `blender.port` - Lab MCP TCP port (default: `9876`)
+- `blender.connect_timeout_s` - TCP connect/read timeout seconds (default: 10)
+- `mlx_server.enabled` - Prefer `mlx_lm.server` over HTTP for Journaler chat and `/agent --backend mlx` (default: true). If unreachable, interactive chat/tui/start prompt y/N to launch it; otherwise fall back to in-process `mlx_lm.load`. Set false to always load in-process.
+- `mlx_server.offer_start` - When true (default), interactive Journaler prompts to start `mlx_lm.server` if it is not reachable
+- `mlx_server.base_url` - OpenAI-compatible base URL (default: `http://127.0.0.1:8081/v1`)
+- `mlx_server.api_key` - Placeholder for OpenAI clients (default: `not-needed`)
+- `mlx_server.timeout_s` - HTTP timeout seconds (default: 600)
 - `horn_iterator.enabled` - Enable the horn iterator agent, CLI, and `/horn` slash command (default: true)
 - `horn_iterator.output_dir` - Directory for sweep exports (CSV/org); defaults to `{workspace_dir}/horn_iterator`
 - `horn_iterator.flare_rate_per_m` - Override the exponential flare rate m (/m); blueprint default 17.8 (fc ≈ 486 Hz)

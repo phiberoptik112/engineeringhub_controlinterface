@@ -7,6 +7,7 @@ import threading
 from pathlib import Path
 from typing import Optional
 
+from engineering_hub import herdr_status
 from engineering_hub.actions.file_ingest import FileIngestAction
 from engineering_hub.agents.backends import _resolve_model_for_agent, create_backend
 from engineering_hub.agents.registry import AgentRegistry
@@ -632,6 +633,7 @@ class Orchestrator:
 
         # Start and wait
         self.start()
+        self.dispatcher.note_idle_if_waiting()
 
         try:
             # Wait for shutdown
@@ -652,28 +654,57 @@ class Orchestrator:
         """
         results = []
         pending = self.notes_manager.get_pending_tasks()
+        if not pending:
+            herdr_status.report("idle", "watching", agent="orchestrator")
 
         for task in pending:
             logger.info(f"Processing: @{task.agent} - {task.description[:50]}")
-            self.notes_manager.mark_task_in_progress(task)
+            herdr_status.report(
+                "working",
+                herdr_status.format_task_message(task.agent, task.description),
+                agent="orchestrator",
+            )
+            success = False
+            error_message: str | None = None
+            try:
+                self.notes_manager.mark_task_in_progress(task)
 
-            result = self._execute_task(task)
-            results.append(result)
+                result = self._execute_task(task)
+                results.append(result)
 
-            if result.success:
-                self.notes_manager.mark_task_completed(task)
-                self.notes_manager.record_task_result(
-                    task,
-                    success=True,
-                    output_path=result.output_path,
+                if result.success:
+                    self.notes_manager.mark_task_completed(task)
+                    self.notes_manager.record_task_result(
+                        task,
+                        success=True,
+                        output_path=result.output_path,
+                    )
+                    success = True
+                else:
+                    self.notes_manager.mark_task_blocked(task, result.error_message)
+                    self.notes_manager.record_task_result(
+                        task,
+                        success=False,
+                        error_message=result.error_message,
+                    )
+                    error_message = result.error_message
+            except Exception:
+                herdr_status.report(
+                    "idle",
+                    "task failed: unexpected error",
+                    agent="orchestrator",
                 )
+                raise
             else:
-                self.notes_manager.mark_task_blocked(task, result.error_message)
-                self.notes_manager.record_task_result(
-                    task,
-                    success=False,
-                    error_message=result.error_message,
-                )
+                if success:
+                    herdr_status.report("idle", "watching", agent="orchestrator")
+                else:
+                    detail = (error_message or "task failed").strip() or "task failed"
+                    herdr_status.report(
+                        "idle",
+                        f"task failed: {detail}",
+                        agent="orchestrator",
+                    )
 
         self._capture_journal_entries()
         return results
