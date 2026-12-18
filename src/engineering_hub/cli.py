@@ -438,9 +438,30 @@ def _apply_cli_overrides(settings: Settings, args: argparse.Namespace) -> Settin
     return settings.model_copy(update=overrides)
 
 
+def _configure_director_gate(settings: Settings) -> None:
+    """Route agent-written journal text into the director's review queue.
+
+    Off when ``director.queue_journal_writes`` is false; then agents write
+    straight into the journal as before.
+    """
+    from engineering_hub.director.gate import JournalGate, configure_gate
+    from engineering_hub.director.queue import ReviewQueue
+
+    if not settings.director_queue_journal_writes:
+        configure_gate(None)
+        return
+    configure_gate(
+        JournalGate(
+            ReviewQueue.for_state_dir(settings.journaler_state_dir),
+            quiet_seconds=settings.director_quiet_seconds,
+        )
+    )
+
+
 def cmd_start(args: argparse.Namespace) -> int:
     """Start the orchestrator."""
     settings = _apply_cli_overrides(load_settings(args.config), args)
+    _configure_director_gate(settings)
 
     if err := _validate_llm_settings(settings):
         return err
@@ -568,6 +589,7 @@ def cmd_status(args: argparse.Namespace) -> int:
 def cmd_run_once(args: argparse.Namespace) -> int:
     """Run once to process all pending tasks, then exit."""
     settings = _apply_cli_overrides(load_settings(args.config), args)
+    _configure_director_gate(settings)
 
     if err := _validate_llm_settings(settings):
         return err
@@ -2677,6 +2699,7 @@ def cmd_journaler(args: argparse.Namespace) -> int:
         return 1
 
     settings = load_settings(args.config)
+    _configure_director_gate(settings)
 
     needs_model = sub in ("start", "chat", "tui", "summarize") or (
         sub == "briefing" and not getattr(args, "latest", False)
@@ -4393,6 +4416,257 @@ def _propose_zettelkasten_notes(
     )
 
 
+def cmd_vault(args: argparse.Namespace) -> int:
+    """Vault health report and on-demand LLM note review (read-only on notes)."""
+    from engineering_hub.vault.commands import run_health, run_note_review
+
+    settings = _apply_cli_overrides(load_settings(args.config), args)
+    sub = getattr(args, "vault_command", None)
+    roam_dir = (
+        Path(args.roam_dir).expanduser()
+        if getattr(args, "roam_dir", None)
+        else settings.org_journal_dir.parent
+    )
+
+    def _out(text: str) -> None:
+        console.print(escape(text), highlight=False)
+
+    if sub == "health":
+        snapshot_dir = settings.journaler_state_dir / "vault_health" if args.save else None
+        return run_health(
+            roam_dir,
+            json_path=Path(args.json) if args.json else None,
+            snapshot_dir=snapshot_dir,
+            top=args.top,
+            out=_out,
+        )
+
+    if sub == "review":
+        backend_factory = None
+        if not args.dry_run:
+            if err := _validate_llm_settings(settings):
+                return err
+            from engineering_hub.agents.backends import create_backend
+
+            def backend_factory():
+                return create_backend(settings)
+
+        out_dir = (
+            Path(args.out_dir).expanduser()
+            if args.out_dir
+            else settings.output_dir / "note-reviews"
+        )
+        return run_note_review(
+            roam_dir,
+            args.note,
+            out_dir=out_dir,
+            backend_factory=backend_factory,
+            prompts_dir=settings.prompts_dir,
+            heading=args.heading,
+            part=args.part,
+            all_parts=args.all_parts,
+            max_context_tokens=args.max_context_tokens,
+            response_tokens=args.response_tokens,
+            dry_run=args.dry_run,
+            prompt_out=Path(args.prompt_out) if args.prompt_out else None,
+            model_label=settings.llm_provider,
+            out=_out,
+        )
+
+    if sub == "postmortem":
+        return _cmd_vault_postmortem(args, settings, roam_dir, _out)
+
+    if sub == "links":
+        return _cmd_vault_links(args, settings, roam_dir, _out)
+
+    if sub == "librarian":
+        return _cmd_vault_librarian(args, settings, roam_dir, _out)
+
+    console.print(
+        "[yellow]Usage:[/yellow] engineering-hub vault {health|review|postmortem|links|librarian}"
+    )
+    return 1
+
+
+def _cmd_vault_librarian(args: argparse.Namespace, settings, roam_dir: Path, _out) -> int:
+    """``vault librarian`` (writes briefs outside the vault, never edits notes)."""
+    from engineering_hub.vault.commands import run_librarian
+
+    use_model = not args.no_llm
+    backend_factory = None
+    if use_model and not args.dry_run:
+        if err := _validate_llm_settings(settings):
+            return err
+        from engineering_hub.agents.backends import create_backend
+
+        def backend_factory():
+            return create_backend(settings)
+
+    out_dir = Path(args.out_dir).expanduser() if args.out_dir else settings.output_dir / "librarian"
+    return run_librarian(
+        roam_dir,
+        out_dir=out_dir,
+        backend_factory=backend_factory,
+        topics=args.topic,
+        since=args.since,
+        until=args.until,
+        days=args.days,
+        limit=args.limit,
+        redo=args.redo,
+        max_passages=args.passages,
+        min_score=args.min_score,
+        use_model=use_model,
+        prompts_dir=settings.prompts_dir,
+        max_context_tokens=args.max_context_tokens,
+        response_tokens=args.response_tokens,
+        dry_run=args.dry_run,
+        prompt_out=Path(args.prompt_out) if args.prompt_out else None,
+        model_label=settings.llm_provider,
+        digest_dir=None if args.no_digest or args.topic else settings.journaler_state_dir,
+        out=_out,
+    )
+
+
+def _cmd_vault_links(args: argparse.Namespace, settings, roam_dir: Path, _out) -> int:
+    """``vault links suggest|accepted`` (writes review files only, never edits notes)."""
+    from engineering_hub.vault.commands import run_link_suggest, run_links_accepted
+
+    links_sub = getattr(args, "links_command", None)
+    if links_sub == "accepted":
+        return run_links_accepted(roam_dir, Path(args.review_file), out=_out)
+    if links_sub == "suggest":
+        use_model = not args.no_llm
+        backend_factory = None
+        if use_model and not args.dry_run:
+            if err := _validate_llm_settings(settings):
+                return err
+            from engineering_hub.agents.backends import create_backend
+
+            def backend_factory():
+                return create_backend(settings)
+
+        out_dir = (
+            Path(args.out_dir).expanduser()
+            if args.out_dir
+            else settings.output_dir / "link-suggestions"
+        )
+        kinds = args.kind or ["journal"]
+        return run_link_suggest(
+            roam_dir,
+            out_dir=out_dir,
+            backend_factory=backend_factory,
+            note_queries=args.note,
+            kinds=None if "all" in kinds else kinds,
+            since=args.since,
+            until=args.until,
+            limit=args.limit,
+            include_linked=args.include_linked,
+            redo=args.redo,
+            include_journal_targets=args.journal_targets,
+            n_candidates=args.candidates,
+            max_links=args.max_links,
+            min_words=args.min_words,
+            use_model=use_model,
+            prompts_dir=settings.prompts_dir,
+            max_context_tokens=args.max_context_tokens,
+            response_tokens=args.response_tokens,
+            dry_run=args.dry_run,
+            prompt_out=Path(args.prompt_out) if args.prompt_out else None,
+            model_label=settings.llm_provider,
+            out=_out,
+        )
+    console.print("[yellow]Usage:[/yellow] engineering-hub vault links {suggest|accepted}")
+    return 1
+
+
+def _cmd_vault_postmortem(args: argparse.Namespace, settings, roam_dir: Path, _out) -> int:
+    """``vault postmortem new|list|due|draft|patterns`` (never edits existing notes)."""
+    from engineering_hub.vault.commands import (
+        run_postmortem_draft,
+        run_postmortem_list,
+        run_postmortem_new,
+        run_postmortem_patterns,
+    )
+
+    pm_sub = getattr(args, "postmortem_command", None)
+    if pm_sub == "new":
+        return run_postmortem_new(
+            roam_dir,
+            args.title,
+            kind=args.kind,
+            event_date=args.date,
+            org=args.org or "",
+            keywords=args.keyword,
+            link_queries=args.link,
+            out_dir=Path(args.dir).expanduser() if args.dir else None,
+            quick=args.quick,
+            print_only=args.print_only,
+            out=_out,
+        )
+    if pm_sub == "list":
+        return run_postmortem_list(roam_dir, out=_out)
+    if pm_sub == "due":
+        return run_postmortem_list(
+            roam_dir, pending_only=True, outcome_after_days=args.outcome_after_days, out=_out
+        )
+    if pm_sub in ("draft", "patterns"):
+        backend_factory = None
+        if not args.dry_run:
+            if err := _validate_llm_settings(settings):
+                return err
+            from engineering_hub.agents.backends import create_backend
+
+            def backend_factory():
+                return create_backend(settings)
+
+        common = dict(
+            backend_factory=backend_factory,
+            prompts_dir=settings.prompts_dir,
+            max_context_tokens=args.max_context_tokens,
+            response_tokens=args.response_tokens,
+            dry_run=args.dry_run,
+            prompt_out=Path(args.prompt_out) if args.prompt_out else None,
+            model_label=settings.llm_provider,
+            out=_out,
+        )
+        if pm_sub == "draft":
+            out_dir = (
+                Path(args.out_dir).expanduser()
+                if args.out_dir
+                else settings.output_dir / "postmortem-drafts"
+            )
+            return run_postmortem_draft(
+                roam_dir,
+                args.title,
+                kind=args.kind,
+                event_date=args.date,
+                start=args.start,
+                end=args.end,
+                terms=args.about or [],
+                org=args.org or "",
+                prep_queries=args.prep,
+                out_dir=out_dir,
+                **common,
+            )
+        out_dir = (
+            Path(args.out_dir).expanduser()
+            if args.out_dir
+            else settings.output_dir / "postmortem-reviews"
+        )
+        return run_postmortem_patterns(
+            roam_dir,
+            out_dir=out_dir,
+            kind=args.kind,
+            since=args.since,
+            limit=args.limit,
+            **common,
+        )
+    console.print(
+        "[yellow]Usage:[/yellow] engineering-hub vault postmortem {new|list|due|draft|patterns}"
+    )
+    return 1
+
+
 def cmd_zettel(args: argparse.Namespace) -> int:
     """Mine daily journals for Zettelkasten note proposals."""
     setup_logging(args.verbose)
@@ -4494,6 +4768,89 @@ def cmd_horn(args: argparse.Namespace) -> int:
         return 0
 
     console.print("[yellow]Usage:[/yellow] engineering-hub horn {sweep|defaults}")
+    return 1
+
+
+def cmd_director(args: argparse.Namespace) -> int:
+    """Scheduled vault jobs and the review queue for agent changes."""
+    from engineering_hub.director import commands as dcmd
+    from engineering_hub.director.jobs import Director, DirectorState, load_job_specs
+    from engineering_hub.director.queue import ReviewQueue
+
+    settings = _apply_cli_overrides(load_settings(args.config), args)
+    sub = getattr(args, "director_command", None) or "status"
+    queue = ReviewQueue.for_state_dir(settings.journaler_state_dir)
+
+    def _out(text: str) -> None:
+        console.print(escape(text), highlight=False)
+
+    if sub == "queue":
+        return dcmd.run_queue_list(queue, history=args.history, out=_out)
+    if sub == "show":
+        return dcmd.run_show(queue, args.item, out=_out)
+    if sub == "accept":
+        return dcmd.run_accept(
+            queue,
+            args.items,
+            all_items=args.all,
+            reports_only=args.reports,
+            force=args.force,
+            out=_out,
+        )
+    if sub == "reject":
+        return dcmd.run_reject(
+            queue,
+            args.items,
+            all_items=args.all,
+            reports_only=args.reports,
+            reason=args.reason or "",
+            out=_out,
+        )
+
+    try:
+        specs = load_job_specs(settings.director_jobs)
+    except ValueError as exc:
+        console.print(f"[red]Error:[/red] {exc}")
+        return 1
+
+    roam_dir = (
+        Path(args.roam_dir).expanduser()
+        if getattr(args, "roam_dir", None)
+        else settings.org_journal_dir.parent
+    )
+    backend_factory = None
+    if sub in ("run", "start") and not getattr(args, "dry_run", False):
+        if any(s.enabled and s.uses_llm for s in specs) and _validate_llm_settings(settings) is None:
+            from engineering_hub.agents.backends import create_backend
+
+            def backend_factory():
+                return create_backend(settings)
+
+    director = Director(
+        specs=specs,
+        queue=queue,
+        state=DirectorState(settings.journaler_state_dir / "director" / "state.json"),
+        roam_dir=roam_dir,
+        output_dir=settings.output_dir,
+        state_dir=settings.journaler_state_dir,
+        backend_factory=backend_factory,
+        prompts_dir=settings.prompts_dir,
+        model_label=settings.llm_provider,
+        quiet_seconds=settings.director_quiet_seconds,
+    )
+
+    if sub == "status":
+        return dcmd.run_status(director, out=_out)
+    if sub == "run":
+        return director.run(
+            only=args.job or None, force=args.all_jobs, dry_run=args.dry_run, out=_out
+        )
+    if sub == "start":
+        return dcmd.run_loop(director, tick_minutes=settings.director_tick_minutes, out=_out)
+
+    console.print(
+        "[yellow]Usage:[/yellow] engineering-hub director {status|run|start|queue|show|accept|reject}"
+    )
     return 1
 
 
@@ -4944,6 +5301,320 @@ def main() -> int:
 
     zettel_sub.add_parser("status", help="Show Zettelkasten proposal state")
 
+    # vault command
+    vault_parser = subparsers.add_parser(
+        "vault",
+        help="Org-roam vault health, note review, post-mortems and link suggestions (never edits notes)",
+    )
+    vault_sub = vault_parser.add_subparsers(dest="vault_command")
+
+    vault_health = vault_sub.add_parser(
+        "health", help="Report link graph health: orphans, hubs, dead links, unlinked mentions"
+    )
+    vault_health.add_argument(
+        "--roam-dir", default=None, help="Org-roam root (default: parent of org_journal_dir)"
+    )
+    vault_health.add_argument("--json", default=None, help="Also write the metrics as JSON here")
+    vault_health.add_argument(
+        "--save",
+        action="store_true",
+        help="Save a dated snapshot under the journaler state dir (vault_health/)",
+    )
+    vault_health.add_argument("--top", type=int, default=10, help="Rows per list (default 10)")
+
+    vault_review = vault_sub.add_parser(
+        "review",
+        help="Ask the LLM to review one note and write suggestions to a review file",
+    )
+    vault_review.add_argument("note", help="Note path, ID, title or alias")
+    vault_review.add_argument("--heading", default=None, help="Review only this heading's section")
+    vault_review.add_argument(
+        "--part", type=int, default=1, help="Which part of a note too large for one pass"
+    )
+    vault_review.add_argument(
+        "--all-parts", action="store_true", help="Review every part, one model call each"
+    )
+    vault_review.add_argument(
+        "--max-context-tokens",
+        type=int,
+        default=12_000,
+        help="Input budget per model call (default 12000)",
+    )
+    vault_review.add_argument(
+        "--response-tokens", type=int, default=2_000, help="Max tokens for the model's answer"
+    )
+    vault_review.add_argument(
+        "--dry-run", action="store_true", help="Build the context and report its size; no model call"
+    )
+    vault_review.add_argument(
+        "--prompt-out", default=None, help="With --dry-run, write the full prompt to this file"
+    )
+    vault_review.add_argument(
+        "--out-dir", default=None, help="Where review files go (default: outputs/note-reviews)"
+    )
+    vault_review.add_argument(
+        "--roam-dir", default=None, help="Org-roam root (default: parent of org_journal_dir)"
+    )
+    vault_review.add_argument(
+        "--llm-provider",
+        dest="llm_provider_override",
+        choices=["anthropic", "mlx", "ollama"],
+        help="Override llm_provider from config",
+    )
+
+    vault_pm = vault_sub.add_parser(
+        "postmortem",
+        help="Post-mortems of interviews, reports and milestones, and patterns across them",
+    )
+    pm_sub = vault_pm.add_subparsers(dest="postmortem_command")
+    _pm_kinds = ["interview", "presentation", "report", "milestone", "project", "other"]
+
+    def _pm_common(p: argparse.ArgumentParser, *, llm: bool) -> None:
+        p.add_argument(
+            "--roam-dir", default=None, help="Org-roam root (default: parent of org_journal_dir)"
+        )
+        if not llm:
+            return
+        p.add_argument(
+            "--max-context-tokens",
+            type=int,
+            default=12_000,
+            help="Input budget for the model call (default 12000)",
+        )
+        p.add_argument(
+            "--response-tokens",
+            type=int,
+            default=4_000,
+            help="Max tokens for the model's answer (default 4000, room for thinking models)",
+        )
+        p.add_argument(
+            "--dry-run", action="store_true", help="Build the context and report its size; no model call"
+        )
+        p.add_argument(
+            "--prompt-out", default=None, help="With --dry-run, write the full prompt to this file"
+        )
+        p.add_argument("--out-dir", default=None, help="Where output files go")
+        p.add_argument(
+            "--llm-provider",
+            dest="llm_provider_override",
+            choices=["anthropic", "mlx", "ollama"],
+            help="Override llm_provider from config",
+        )
+
+    pm_new = pm_sub.add_parser("new", help="Create a post-mortem note from the template")
+    pm_new.add_argument("title", help='Event title, e.g. "Sesame call with Jesse"')
+    pm_new.add_argument("--kind", choices=_pm_kinds, default="interview")
+    pm_new.add_argument("--date", default=None, help="Event date YYYY-MM-DD (default today)")
+    pm_new.add_argument("--org", default=None, help="Company, client or team")
+    pm_new.add_argument(
+        "--keyword", action="append", help="Word that finds related journal lines (repeatable)"
+    )
+    pm_new.add_argument(
+        "--link", action="append", help="Note to list under Sources (path, ID, title; repeatable)"
+    )
+    pm_new.add_argument(
+        "--quick", action="store_true", help="Short template: what happened, well, improve, impressions, outcome, next time"
+    )
+    pm_new.add_argument("--dir", default=None, help="Folder for the note (default <roam>/postmortems)")
+    pm_new.add_argument(
+        "--print", dest="print_only", action="store_true", help="Print the note instead of writing it"
+    )
+    _pm_common(pm_new, llm=False)
+
+    pm_list = pm_sub.add_parser("list", help="List post-mortem notes")
+    _pm_common(pm_list, llm=False)
+
+    pm_due = pm_sub.add_parser(
+        "due", help="Post-mortems not written up yet or with a pending outcome (exit 3 if any)"
+    )
+    pm_due.add_argument(
+        "--outcome-after-days",
+        type=int,
+        default=14,
+        help="Flag a pending outcome this many days after the event (default 14)",
+    )
+    _pm_common(pm_due, llm=False)
+
+    pm_draft = pm_sub.add_parser(
+        "draft", help="Ask the LLM to draft a post-mortem from journal entries around an event"
+    )
+    pm_draft.add_argument("title", help="Event title")
+    pm_draft.add_argument("--date", required=True, help="Event date YYYY-MM-DD")
+    pm_draft.add_argument("--kind", choices=_pm_kinds, default="interview")
+    pm_draft.add_argument("--org", default=None, help="Company, client or team")
+    pm_draft.add_argument(
+        "--about", action="append", help="Word that marks relevant journal lines (repeatable)"
+    )
+    pm_draft.add_argument("--from", dest="start", default=None, help="Window start (default date - 14d)")
+    pm_draft.add_argument("--to", dest="end", default=None, help="Window end (default date + 14d)")
+    pm_draft.add_argument(
+        "--prep", action="append", help="Prep note whose heading word counts show prep effort"
+    )
+    _pm_common(pm_draft, llm=True)
+
+    pm_pat = pm_sub.add_parser(
+        "patterns", help="Ask the LLM for patterns across post-mortems; writes a report"
+    )
+    pm_pat.add_argument("--kind", choices=_pm_kinds, default=None, help="Only this kind of event")
+    pm_pat.add_argument("--since", default=None, help="Only events on or after YYYY-MM-DD")
+    pm_pat.add_argument(
+        "--limit", type=int, default=12, help="Most recent events to include (default 12)"
+    )
+    _pm_common(pm_pat, llm=True)
+
+    vault_links = vault_sub.add_parser(
+        "links",
+        help="Propose org-roam links for unlinked notes into a review file (never edits notes)",
+    )
+    links_sub = vault_links.add_subparsers(dest="links_command")
+    links_suggest = links_sub.add_parser(
+        "suggest",
+        help="Find candidate notes by keywords, let the LLM pick, write a review file",
+    )
+    links_suggest.add_argument(
+        "--note", action="append", help="Only this note (path, ID, title; repeatable)"
+    )
+    links_suggest.add_argument(
+        "--kind",
+        action="append",
+        choices=["journal", "project", "reference", "root", "other", "all"],
+        help="Which notes to suggest links for (repeatable; default journal)",
+    )
+    links_suggest.add_argument("--since", default=None, help="Only notes dated on or after YYYY-MM-DD")
+    links_suggest.add_argument("--until", default=None, help="Only notes dated on or before YYYY-MM-DD")
+    links_suggest.add_argument(
+        "--limit", type=int, default=10, help="Notes per run, newest first (default 10; 0 = all)"
+    )
+    links_suggest.add_argument(
+        "--include-linked",
+        action="store_true",
+        help="Also notes that already have links (default: only notes with none)",
+    )
+    links_suggest.add_argument(
+        "--redo", action="store_true", help="Include notes that an earlier run already covered"
+    )
+    links_suggest.add_argument(
+        "--journal-targets",
+        action="store_true",
+        help="Allow links to journal notes too (default: project, reference and other notes)",
+    )
+    links_suggest.add_argument(
+        "--candidates", type=int, default=12, help="Candidates per note sent to the model (default 12)"
+    )
+    links_suggest.add_argument(
+        "--max-links", type=int, default=5, help="Most links proposed per note (default 5)"
+    )
+    links_suggest.add_argument(
+        "--min-words", type=int, default=15, help="Skip notes shorter than this (default 15)"
+    )
+    links_suggest.add_argument(
+        "--no-llm",
+        action="store_true",
+        help="Skip the model; propose the strongest keyword candidates",
+    )
+    links_suggest.add_argument(
+        "--max-context-tokens",
+        type=int,
+        default=8_000,
+        help="Input budget per model call (default 8000)",
+    )
+    links_suggest.add_argument(
+        "--response-tokens",
+        type=int,
+        default=4_000,
+        help="Max tokens for each answer (default 4000, room for thinking models)",
+    )
+    links_suggest.add_argument(
+        "--dry-run", action="store_true", help="Show candidates and context sizes; no model call"
+    )
+    links_suggest.add_argument(
+        "--prompt-out", default=None, help="With --dry-run, write each prompt to this file"
+    )
+    links_suggest.add_argument(
+        "--out-dir", default=None, help="Where review files go (default: outputs/link-suggestions)"
+    )
+    links_suggest.add_argument(
+        "--roam-dir", default=None, help="Org-roam root (default: parent of org_journal_dir)"
+    )
+    links_suggest.add_argument(
+        "--llm-provider",
+        dest="llm_provider_override",
+        choices=["anthropic", "mlx", "ollama"],
+        help="Override llm_provider from config",
+    )
+    links_accepted = links_sub.add_parser(
+        "accepted", help="Print the links you ticked in a review file, grouped by note"
+    )
+    links_accepted.add_argument("review_file", help="A link-suggestions .org file")
+    links_accepted.add_argument(
+        "--roam-dir", default=None, help="Org-roam root (default: parent of org_journal_dir)"
+    )
+
+    vault_lib = vault_sub.add_parser(
+        "librarian",
+        help="Brief your newest journal topics with back-references from older notes (never edits notes)",
+    )
+    vault_lib.add_argument(
+        "--topic",
+        action="append",
+        help="Brief this topic instead of reading the journal (repeatable)",
+    )
+    vault_lib.add_argument(
+        "--days", type=int, default=2, help="Journal days to read, ending today (default 2)"
+    )
+    vault_lib.add_argument("--since", default=None, help="First journal day, YYYY-MM-DD (overrides --days)")
+    vault_lib.add_argument("--until", default=None, help="Last journal day, YYYY-MM-DD (default today)")
+    vault_lib.add_argument(
+        "--limit", type=int, default=5, help="Topics per run, newest first (default 5; 0 = all)"
+    )
+    vault_lib.add_argument(
+        "--redo", action="store_true", help="Brief topics again even if unchanged since their last brief"
+    )
+    vault_lib.add_argument(
+        "--passages", type=int, default=8, help="Most past passages per topic (default 8)"
+    )
+    vault_lib.add_argument(
+        "--min-score",
+        type=float,
+        default=8.0,
+        help="Lowest match score kept (default 8; lower finds more, weaker matches)",
+    )
+    vault_lib.add_argument(
+        "--no-llm", action="store_true", help="Skip the model; list matched passages and flagged lines"
+    )
+    vault_lib.add_argument(
+        "--max-context-tokens", type=int, default=8_000, help="Input budget per model call (default 8000)"
+    )
+    vault_lib.add_argument(
+        "--response-tokens",
+        type=int,
+        default=4_000,
+        help="Max tokens for each answer (default 4000, room for thinking models)",
+    )
+    vault_lib.add_argument(
+        "--dry-run", action="store_true", help="Show topics, matches and context sizes; no model call"
+    )
+    vault_lib.add_argument(
+        "--prompt-out", default=None, help="With --dry-run, write each prompt to this file"
+    )
+    vault_lib.add_argument(
+        "--out-dir", default=None, help="Where briefs go (default: outputs/librarian)"
+    )
+    vault_lib.add_argument(
+        "--no-digest",
+        action="store_true",
+        help="Don't add today's digest to the Journaler's chat context",
+    )
+    vault_lib.add_argument(
+        "--roam-dir", default=None, help="Org-roam root (default: parent of org_journal_dir)"
+    )
+    vault_lib.add_argument(
+        "--llm-provider",
+        dest="llm_provider_override",
+        choices=["anthropic", "mlx", "ollama"],
+        help="Override llm_provider from config",
+    )
+
     # memory command
     memory_parser = subparsers.add_parser("memory", help="Inspect the local memory database")
     memory_sub = memory_parser.add_subparsers(dest="memory_command")
@@ -4956,6 +5627,70 @@ def main() -> int:
     search_p = memory_sub.add_parser("search", help="Semantic search")
     search_p.add_argument("query", help="Search query")
     search_p.add_argument("--k", type=int, default=5, help="Max results")
+
+    # director command
+    director_parser = subparsers.add_parser(
+        "director",
+        help="Scheduled vault jobs and one review queue for agent changes to your notes",
+    )
+    director_sub = director_parser.add_subparsers(dest="director_command")
+
+    director_sub.add_parser("status", help="Jobs, when they last ran and what is queued")
+
+    d_run = director_sub.add_parser(
+        "run", help="Run jobs that are due now (for cron/launchd), then exit"
+    )
+    d_run.add_argument("--job", action="append", help="Run this job now, due or not (repeatable)")
+    d_run.add_argument("--all-jobs", action="store_true", help="Run every enabled job now")
+    d_run.add_argument(
+        "--dry-run", action="store_true", help="Say what would run; no model calls, nothing queued"
+    )
+    d_run.add_argument(
+        "--roam-dir", default=None, help="Org-roam root (default: parent of org_journal_dir)"
+    )
+    d_run.add_argument(
+        "--llm-provider",
+        dest="llm_provider_override",
+        choices=["anthropic", "mlx", "ollama"],
+        help="Override llm_provider from config",
+    )
+
+    d_start = director_sub.add_parser(
+        "start", help="Keep running and run jobs as they come due (director.tick_minutes)"
+    )
+    d_start.add_argument(
+        "--roam-dir", default=None, help="Org-roam root (default: parent of org_journal_dir)"
+    )
+    d_start.add_argument(
+        "--llm-provider",
+        dest="llm_provider_override",
+        choices=["anthropic", "mlx", "ollama"],
+        help="Override llm_provider from config",
+    )
+
+    d_queue = director_sub.add_parser("queue", help="List what is waiting for you")
+    d_queue.add_argument("--history", action="store_true", help="Show recently resolved items")
+
+    d_show = director_sub.add_parser("show", help="Show one queued item in full")
+    d_show.add_argument("item", help="Item id (the first few characters are enough)")
+
+    for name, verb in (("accept", "Apply"), ("reject", "Drop")):
+        p = director_sub.add_parser(
+            name,
+            help=f"{verb} queued items"
+            + (" (journal text is written; reports are marked read)" if name == "accept" else ""),
+        )
+        p.add_argument("items", nargs="*", help="Item ids")
+        p.add_argument("--all", action="store_true", help="Every pending item")
+        p.add_argument("--reports", action="store_true", help="Every pending report")
+        if name == "accept":
+            p.add_argument(
+                "--force",
+                action="store_true",
+                help="Write even if Emacs shows unsaved changes to the file",
+            )
+        else:
+            p.add_argument("--reason", default=None, help="Why, kept in the history")
 
     diag_parser = subparsers.add_parser(
         "diagnostic",
@@ -5031,6 +5766,8 @@ def main() -> int:
         "docker": cmd_docker,
         "load": cmd_load,
         "zettel": cmd_zettel,
+        "vault": cmd_vault,
+        "director": cmd_director,
         "horn": cmd_horn,
         "memory": cmd_memory,
         "weekly-review": cmd_weekly_review,

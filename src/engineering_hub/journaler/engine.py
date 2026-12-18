@@ -19,7 +19,8 @@ from datetime import date, datetime, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable, Iterator
 
-from engineering_hub.journaler.org_writer import append_to_heading, read_section_body
+from engineering_hub.director.gate import gated_append
+from engineering_hub.journaler.org_writer import read_section_body
 from engineering_hub.memory.service import MemoryResult, MemoryService
 
 if TYPE_CHECKING:
@@ -216,11 +217,12 @@ def _write_relation_link(
     link_text = f"- {link_label} ({hit.similarity:.0%} match): {excerpt}"
 
     try:
-        append_to_heading(
+        gated_append(
             today_path,
             _CROSS_REF_HEADING,
             link_text,
-            create_heading_if_missing=True,
+            source="journaler.cross-ref",
+            title=f"Cross-reference: {link_label}",
         )
     except Exception as exc:
         logger.warning("Failed to write relation link to journal (non-fatal): %s", exc)

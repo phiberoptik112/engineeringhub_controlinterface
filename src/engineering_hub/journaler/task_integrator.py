@@ -26,11 +26,11 @@ from datetime import date, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from engineering_hub.director.gate import gated_append_to_today_journal
 from engineering_hub.journaler.briefing_tasks import _read_recent_chat_context
 from engineering_hub.journaler.org_writer import (
     _create_journal_file,
     _today_journal_path,
-    append_to_today_journal,
     read_section_body,
 )
 
@@ -525,10 +525,15 @@ class TaskIntegrator:
                     continue
                 if proposal.task_line() not in approved_lines:
                     continue
-                ok, _msg = append_to_today_journal(
+                # You ticked this box already, so it is written without a
+                # second review; the director only holds it while the
+                # journal is open with unsaved edits.
+                ok, _msg = gated_append_to_today_journal(
                     self._journal_dir,
                     self._output_section,
                     f"- [ ] @{proposal.agent_type}: {proposal.description}",
+                    source="task-integrator.approved",
+                    review=False,
                 )
                 if ok:
                     proposal.approved = True
@@ -553,8 +558,12 @@ class TaskIntegrator:
         lines.append("")
         lines.append(_REPLY_MARKER)
         lines.append("")
-        append_to_today_journal(
-            self._journal_dir, self._conversation_section, "\n".join(lines)
+        gated_append_to_today_journal(
+            self._journal_dir,
+            self._conversation_section,
+            "\n".join(lines),
+            source="task-integrator.questions",
+            title=f"Questions: {entry.topic}",
         )
 
     def _write_proposal_block(self, entry: ConversationEntry) -> None:
@@ -569,8 +578,12 @@ class TaskIntegrator:
         for proposal in entry.proposals:
             lines.append(f"- [ ] @{proposal.agent_type}: {proposal.description}")
         lines.append("")
-        append_to_today_journal(
-            self._journal_dir, self._conversation_section, "\n".join(lines)
+        gated_append_to_today_journal(
+            self._journal_dir,
+            self._conversation_section,
+            "\n".join(lines),
+            source="task-integrator.proposals",
+            title=f"Proposed tasks: {entry.topic}",
         )
 
     # -- parsers ---------------------------------------------------------

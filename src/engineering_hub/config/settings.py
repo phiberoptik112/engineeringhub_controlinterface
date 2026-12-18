@@ -823,6 +823,30 @@ class Settings(BaseSettings):
         description="Minimum cosine similarity for Zettelkasten link suggestions",
     )
 
+    # Director: one schedule and one review queue over the agents
+    director_queue_journal_writes: bool = Field(
+        default=True,
+        description="Hold agent-written journal text (briefings, cross-references, "
+        "Task-Integrator questions, Orchestrator messages) in the review queue until "
+        "you accept it with `director accept`. False restores direct writes.",
+    )
+    director_quiet_seconds: int = Field(
+        default=120,
+        ge=0,
+        description="Pre-approved writes wait until the target file has not been saved "
+        "for this many seconds",
+    )
+    director_tick_minutes: float = Field(
+        default=5.0,
+        gt=0,
+        description="How often `director start` checks for due jobs",
+    )
+    director_jobs: list[dict[str, Any]] | None = Field(
+        default=None,
+        description="Scheduled director jobs (None = built-in defaults: vault-health, "
+        "postmortem-due, note-review, postmortem-patterns)",
+    )
+
     # ── Per-agent model routing ─────────────────────────────────────
     agents_reasoning_model: str = Field(
         default="",
@@ -1673,6 +1697,19 @@ class Settings(BaseSettings):
                 flat_config["zettelkasten_link_similarity_threshold"] = zettel[
                     "link_similarity_threshold"
                 ]
+
+        if isinstance(config.get("director"), dict):
+            director = config["director"]
+            if director.get("queue_journal_writes") is not None:
+                flat_config["director_queue_journal_writes"] = bool(
+                    director["queue_journal_writes"]
+                )
+            if director.get("quiet_seconds") is not None:
+                flat_config["director_quiet_seconds"] = int(director["quiet_seconds"])
+            if director.get("tick_minutes") is not None:
+                flat_config["director_tick_minutes"] = float(director["tick_minutes"])
+            if director.get("jobs") is not None:
+                flat_config["director_jobs"] = list(director["jobs"] or [])
 
         def _is_empty(v: object) -> bool:
             if v is None or v == "":

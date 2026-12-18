@@ -106,7 +106,7 @@ def test_write_section_to_journal_respects_disabled_flag(tmp_path: Path) -> None
     config = _minimal_config(tmp_path, append_to_journal=False)
 
     with patch(
-        "engineering_hub.journaler.daemon.upsert_section_in_today_journal"
+        "engineering_hub.journaler.daemon.gated_upsert_in_today_journal"
     ) as mock_upsert:
         _write_section_to_journal(
             config,
@@ -148,7 +148,7 @@ def test_write_section_to_journal_logs_warning_on_failure(tmp_path: Path) -> Non
     config = _minimal_config(tmp_path)
 
     with patch(
-        "engineering_hub.journaler.daemon.upsert_section_in_today_journal",
+        "engineering_hub.journaler.daemon.gated_upsert_in_today_journal",
         return_value=(False, "disk full"),
     ):
         with patch("engineering_hub.journaler.daemon.logger") as mock_logger:
