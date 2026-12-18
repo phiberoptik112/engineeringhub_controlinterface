@@ -5,6 +5,7 @@ import threading
 from queue import Empty, Queue
 from typing import Callable
 
+from engineering_hub import herdr_status
 from engineering_hub.core.constants import TaskStatus
 from engineering_hub.core.models import ParsedTask, TaskResult
 from engineering_hub.notes.manager import SharedNotesManager
@@ -33,6 +34,8 @@ class TaskDispatcher:
         self._processing = False
         self._worker_thread: threading.Thread | None = None
         self._stop_event = threading.Event()
+        self._status_lock = threading.Lock()
+        self._task_running = False
 
     def check_for_pending_tasks(self) -> list[ParsedTask]:
         """Check for and queue pending tasks.
@@ -75,10 +78,11 @@ class TaskDispatcher:
 
         # Mark as in progress
         logger.info(f"Starting task: @{task.agent} - {task.description[:50]}")
-        self.notes_manager.mark_task_in_progress(task)
-
+        self._herdr_begin(task)
+        success = False
+        error_message: str | None = None
         try:
-            # Execute the task
+            self.notes_manager.mark_task_in_progress(task)
             result = self.task_executor(task)
 
             # Update status based on result
@@ -89,6 +93,7 @@ class TaskDispatcher:
                     success=True,
                     output_path=result.output_path,
                 )
+                success = True
             else:
                 self.notes_manager.mark_task_blocked(task, result.error_message)
                 self.notes_manager.record_task_result(
@@ -96,13 +101,17 @@ class TaskDispatcher:
                     success=False,
                     error_message=result.error_message,
                 )
+                error_message = result.error_message
 
             return result
 
         except Exception as e:
             logger.error(f"Task execution failed: {e}")
+            error_message = str(e)
             self.notes_manager.mark_task_blocked(task, str(e))
             return TaskResult(task=task, success=False, error_message=str(e))
+        finally:
+            self._herdr_end(success=success, error_message=error_message)
 
     def start_worker(self) -> None:
         """Start the background worker thread."""
@@ -148,23 +157,38 @@ class TaskDispatcher:
                 return
 
             # Process the task
-            self.notes_manager.mark_task_in_progress(task)
-            result = self.task_executor(task)
+            self._herdr_begin(task)
+            success = False
+            error_message: str | None = None
+            try:
+                self.notes_manager.mark_task_in_progress(task)
+                result = self.task_executor(task)
 
-            if result.success:
-                self.notes_manager.mark_task_completed(task)
-                self.notes_manager.record_task_result(
-                    task,
-                    success=True,
-                    output_path=result.output_path,
-                )
-            else:
-                self.notes_manager.mark_task_blocked(task, result.error_message)
-                self.notes_manager.record_task_result(
-                    task,
-                    success=False,
-                    error_message=result.error_message,
-                )
+                if result.success:
+                    self.notes_manager.mark_task_completed(task)
+                    self.notes_manager.record_task_result(
+                        task,
+                        success=True,
+                        output_path=result.output_path,
+                    )
+                    success = True
+                else:
+                    self.notes_manager.mark_task_blocked(task, result.error_message)
+                    self.notes_manager.record_task_result(
+                        task,
+                        success=False,
+                        error_message=result.error_message,
+                    )
+                    error_message = result.error_message
+            except Exception as e:
+                logger.error(f"Worker error processing task: {e}")
+                error_message = str(e)
+                try:
+                    self.notes_manager.mark_task_blocked(task, str(e))
+                except Exception:
+                    pass
+            finally:
+                self._herdr_end(success=success, error_message=error_message)
 
         except Exception as e:
             logger.error(f"Worker error processing task: {e}")
@@ -172,6 +196,31 @@ class TaskDispatcher:
                 self.notes_manager.mark_task_blocked(task, str(e))
             except Exception:
                 pass
+
+    def note_idle_if_waiting(self) -> None:
+        """Report idle when the worker is not inside a task."""
+        with self._status_lock:
+            if not self._task_running:
+                herdr_status.report("idle", "watching", agent="orchestrator")
+
+    def _herdr_begin(self, task: ParsedTask) -> None:
+        with self._status_lock:
+            self._task_running = True
+            herdr_status.report(
+                "working",
+                herdr_status.format_task_message(task.agent, task.description),
+                agent="orchestrator",
+            )
+
+    def _herdr_end(self, *, success: bool, error_message: str | None) -> None:
+        if success:
+            message = "watching"
+        else:
+            detail = (error_message or "task failed").strip() or "task failed"
+            message = f"task failed: {detail}"
+        with self._status_lock:
+            self._task_running = False
+            herdr_status.report("idle", message, agent="orchestrator")
 
     @property
     def queue_size(self) -> int:

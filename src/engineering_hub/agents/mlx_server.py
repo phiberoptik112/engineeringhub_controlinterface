@@ -21,6 +21,7 @@ from urllib.parse import urlparse
 
 import requests
 
+from engineering_hub import herdr_status
 from engineering_hub.agents.backends import ToolAwareResponse, ToolCall
 from engineering_hub.core.exceptions import LLMBackendError
 
@@ -180,11 +181,15 @@ def offer_start_mlx_server_if_needed(
 
     _print(f"mlx_lm.server is not running at {base_url}.")
     ask = prompt_fn or input
+    herdr_status.report("blocked", "Start mlx_lm.server?", agent="journaler")
+    prompt = "Start mlx_lm.server now for tool calling (/agent blender, etc.)? [y/N]: "
     try:
-        answer = str(ask("Start mlx_lm.server now for tool calling (/agent blender, etc.)? [y/N]: ")).strip().lower()
+        answer = str(ask(prompt)).strip().lower()
     except (EOFError, KeyboardInterrupt):
         _print("Declined — continuing without mlx_lm.server.")
         return False
+    finally:
+        herdr_status.report("working", "loading model", agent="journaler")
 
     if answer not in ("y", "yes"):
         _print("Declined — continuing with in-process MLX (no tool calling).")

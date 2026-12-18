@@ -1983,6 +1983,30 @@ mlx_lm.server --model mlx-community/Qwen3-30B-A3B-Instruct-2507-4bit \
 
 Use a **tool-capable** instruct checkpoint; in-process MLX (`mlx_server.enabled: false`) cannot drive Blender tools. Claude remains available via `--backend claude` / `auto`.
 
+### Running under Herdr
+
+Herdr can hold the inference server, the orchestrator, and Journaler in one space. When a process is started inside a Herdr pane (`HERDR_ENV=1`), Journaler chat, the TUI, and `engineering-hub start` report `idle`, `working`, and `blocked` with `herdr pane report-agent`. Outside Herdr the same commands behave as before.
+
+The Herdr TUI and the desktop app each keep their own server, so build the space in the one you have open. Start each process as the shell of its own pane. A pane wrapped in tmux cannot report status. Herdr's server keeps the processes running after the UI detaches.
+
+```bash
+# pane: mlx  — Journaler and the orchestrator attach when mlx_server.enabled is true
+source .venv/bin/activate
+mlx_lm.server --model mlx-community/Qwen3-30B-A3B-Instruct-2507-4bit \
+  --host 127.0.0.1 --port 8081 --max-tokens 4096
+
+# pane: orchestrator
+source .venv/bin/activate
+engineering-hub start
+
+# pane: journaler
+source .venv/bin/activate
+engineering-hub journaler chat
+# or: engineering-hub journaler tui
+```
+
+`code-engineer` runs Pi as a subprocess of the Journaler pane (`pi --mode json`), so that pane stays `working` for the whole run. Interactive Pi in its own pane reports status through OSC 7501 on its own. The Journaler daemon (`engineering-hub journaler start`) does not report Herdr status.
+
 ### Manual validation prompts
 
 Fixture: open a `.blend` with a closed mesh named `TestSolid` (e.g. 2×1×0.5 m box, scale applied).

@@ -16,6 +16,7 @@ from rich.panel import Panel
 from rich.table import Table
 from rich.text import Text
 
+from engineering_hub import herdr_status
 from engineering_hub.actions.file_ingest import read_path_content_for_load
 from engineering_hub.code.project_registry import CodeProjectError
 from engineering_hub.code.project_setup import (
@@ -479,6 +480,10 @@ def cmd_start(args: argparse.Namespace) -> int:
     console.print(f"  Notes: {settings.notes_file}")
     console.print(f"  Outputs: {settings.output_dir}")
 
+    herdr_status.configure(
+        agent="orchestrator",
+        resume_argv=["engineering-hub", *sys.argv[1:]],
+    )
     try:
         orchestrator = Orchestrator(settings)
         orchestrator.run()
@@ -573,6 +578,10 @@ def cmd_run_once(args: argparse.Namespace) -> int:
 
     console.print("[bold]Processing pending tasks...[/bold]")
 
+    herdr_status.configure(
+        agent="orchestrator",
+        resume_argv=["engineering-hub", *sys.argv[1:]],
+    )
     try:
         orchestrator = Orchestrator(settings)
         results = orchestrator.process_pending_now()
@@ -792,11 +801,17 @@ def cmd_mcp_server(args: argparse.Namespace) -> int:
 
 
 def _read_chat_line(prompt: str) -> str | None:
-    """Read a line; Ctrl-C / EOF returns ``None`` without leaving chat."""
+    """Read a line; Ctrl-C / EOF returns ``None`` without leaving chat.
+
+    Used by the code-project recovery prompts, which are real stdin waits.
+    """
+    herdr_status.report("blocked", "choose a code project", agent="journaler")
     try:
         return input(prompt).strip()
     except (KeyboardInterrupt, EOFError):
         return None
+    finally:
+        herdr_status.report("working", "responding", agent="journaler")
 
 
 def _prompt_code_project(
@@ -1179,6 +1194,11 @@ def _interactive_output_choice(
             "3=continue same turn, 4=continue as follow-up), "
             "or press Enter to keep the partial answer.[/dim]"
         )
+        herdr_status.report(
+            "blocked",
+            "output may be incomplete",
+            agent="journaler",
+        )
         try:
             choice = input(
                 "Your choice [1=summarize history / 2=summarize both / "
@@ -1186,6 +1206,8 @@ def _interactive_output_choice(
             ).strip()
         except (KeyboardInterrupt, EOFError):
             return "stop"
+        finally:
+            herdr_status.report("working", "responding", agent="journaler")
         mapping: dict[str, Action] = {
             "1": "summarize_history",
             "2": "summarize_both",
@@ -2869,6 +2891,8 @@ def cmd_journaler(args: argparse.Namespace) -> int:
         console.print("[bold]Loading Journaler model for interactive chat...[/bold]")
         from engineering_hub.agents.mlx_server import offer_start_mlx_server_if_needed
 
+        _herdr_resume = ["engineering-hub", *sys.argv[1:]]
+        herdr_status.configure(agent="journaler", resume_argv=_herdr_resume)
         offer_start_mlx_server_if_needed(
             settings,
             chat_model_ctx.spec.model_path,
@@ -2934,6 +2958,15 @@ def cmd_journaler(args: argparse.Namespace) -> int:
         conv_status = attach_conversations_to_engine(engine, config)
         if conv_status:
             console.print(f"[dim]{escape(conv_status)}[/dim]")
+        herdr_status.configure(
+            agent="journaler",
+            resume_argv=_herdr_resume,
+            session_id_provider=lambda: (
+                engine.active_conversation.id
+                if engine.active_conversation is not None
+                else None
+            ),
+        )
 
         delegator = build_delegator(
             backend,
@@ -2993,6 +3026,7 @@ def cmd_journaler(args: argparse.Namespace) -> int:
         log = logging.getLogger(__name__)
         try:
             while True:
+                herdr_status.report("idle", "waiting for input", agent="journaler")
                 try:
                     user_input = prompt_line("You: ")
                 except (KeyboardInterrupt, EOFError):
@@ -3006,6 +3040,7 @@ def cmd_journaler(args: argparse.Namespace) -> int:
                     continue
                 if user_input.lower() in ("exit", "quit", ":q"):
                     break
+                herdr_status.report("working", "responding", agent="journaler")
                 if user_input.startswith("/"):
                     try:
                         _handle_chat_slash_command(
@@ -3110,10 +3145,13 @@ def cmd_journaler(args: argparse.Namespace) -> int:
                     console.print(
                         f"[cyan]Proposed dispatch:[/cyan] {escape(dispatch_cmd)}\n"
                     )
+                    herdr_status.report("blocked", "Run it?", agent="journaler")
                     try:
                         confirm = input("Run it? [y/N]: ").strip().lower()
                     except (KeyboardInterrupt, EOFError):
                         confirm = ""
+                    finally:
+                        herdr_status.report("working", "responding", agent="journaler")
                     if confirm == "y":
                         console.print("[dim]Running agent…[/dim]")
                         try:
@@ -3148,6 +3186,7 @@ def cmd_journaler(args: argparse.Namespace) -> int:
                 )
         except (KeyboardInterrupt, EOFError):
             pass
+        herdr_status.report("idle", "waiting for input", agent="journaler")
         console.print("\n[dim]Chat ended.[/dim]")
         return 0
 
@@ -3164,6 +3203,8 @@ def cmd_journaler(args: argparse.Namespace) -> int:
         console.print("[bold]Loading Journaler for TUI mode...[/bold]")
         from engineering_hub.agents.mlx_server import offer_start_mlx_server_if_needed
 
+        _herdr_resume = ["engineering-hub", *sys.argv[1:]]
+        herdr_status.configure(agent="journaler", resume_argv=_herdr_resume)
         offer_start_mlx_server_if_needed(
             settings,
             spec.model_path,
@@ -3223,6 +3264,15 @@ def cmd_journaler(args: argparse.Namespace) -> int:
         from engineering_hub.journaler.conversations_config import attach_conversations_to_engine
 
         attach_conversations_to_engine(engine, config)
+        herdr_status.configure(
+            agent="journaler",
+            resume_argv=_herdr_resume,
+            session_id_provider=lambda: (
+                engine.active_conversation.id
+                if engine.active_conversation is not None
+                else None
+            ),
+        )
 
         delegator = build_delegator(
             backend,
