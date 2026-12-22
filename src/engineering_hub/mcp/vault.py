@@ -3,8 +3,8 @@
 Thin MCP layer over :class:`engineering_hub.vault.access.VaultAccess`.  Mounted
 into the engineering-brain server under the ``vault`` namespace, so clients
 (Claude Code, Claude Desktop, Cursor) see ``vault_search``, ``vault_get``,
-``vault_neighbors``, ``vault_timeline``, ``vault_context`` and
-``vault_unlinked_mentions``.
+``vault_passages``, ``vault_neighbors``, ``vault_timeline``, ``vault_context``
+and ``vault_unlinked_mentions``.
 
 Privacy: MCP callers are usually cloud models, so notes matching
 ``llm_privacy`` (``llm_private_tags`` / ``llm_private_dirs``) are always left
@@ -12,7 +12,9 @@ out, exactly as for cloud model profiles.
 
 The vault root is the parent of ``org_journal_dir`` (the same default the
 ``engineering-hub vault`` commands use), overridable with the
-``ENGINEERING_HUB_VAULT_ROOT`` environment variable.
+``ENGINEERING_HUB_VAULT_ROOT`` environment variable.  The search cache lives in
+``<workspace>/.journaler/vault.db`` (``ENGINEERING_HUB_VAULT_DB`` overrides it);
+deleting it is safe, it is rebuilt on the next call.
 
 Nothing here edits notes.
 """
@@ -34,8 +36,9 @@ mcp = FastMCP(
     instructions=(
         "Read-only tools over the user's org-roam engineering vault (daily journals, "
         "project notes, references). Start with vault_context for a topic, or "
-        "vault_search to find nodes. Results carry org-roam IDs: link to a node "
-        "with [[id:<id>][<title>]]. Journal text is personal; quote it only to the user."
+        "vault_search to find nodes, vault_passages for text to answer from. "
+        "Results carry org-roam IDs: link to a node with [[id:<id>][<title>]]. "
+        "Journal text is personal; quote it only to the user."
     ),
 )
 
@@ -47,6 +50,14 @@ def _vault_root(settings: Any) -> Path:
     if env:
         return Path(env).expanduser()
     return Path(settings.org_journal_dir).expanduser().parent
+
+
+def vault_db_path(settings: Any) -> Path:
+    """Where the ``vault.db`` cache lives: ``<workspace>/.journaler/vault.db``."""
+    env = os.environ.get("ENGINEERING_HUB_VAULT_DB")
+    if env:
+        return Path(env).expanduser()
+    return Path(settings.journaler_state_dir).expanduser() / "vault.db"
 
 
 def get_access() -> VaultAccess:
@@ -63,7 +74,9 @@ def get_access() -> VaultAccess:
             tags=list(settings.llm_private_tags or []),
             dirs=list(settings.llm_private_dirs or []),
         )
-        _access = VaultAccess(_vault_root(settings), privacy=privacy)
+        _access = VaultAccess(
+            _vault_root(settings), privacy=privacy, db_path=vault_db_path(settings)
+        )
     return _access
 
 
@@ -94,7 +107,7 @@ def search(
     tags: list[str] | None = None,
     limit: int = 10,
 ) -> str:
-    """Find vault nodes by title, alias, tag or body text (keyword ranking).
+    """Find vault nodes by title, alias, tag or body text (full-text, BM25).
 
     kind: journal | project | reference | root | agent | other.
     since: YYYY-MM-DD, journals on or after that date only.
@@ -103,6 +116,29 @@ def search(
     if not hits:
         return f"No vault nodes match {query!r}."
     return _dump([h.to_dict() for h in hits])
+
+
+@mcp.tool
+def passages(
+    query: str,
+    kind: str | None = None,
+    since: str | None = None,
+    limit: int = 8,
+) -> str:
+    """The best-matching passages (heading-sized chunks of text) for a query.
+
+    Use this when you need the actual text to answer from, rather than which
+    nodes exist. At most two passages per note. Each carries the node's ID and
+    org link, the heading path and the 1-based line it starts on."""
+    found = get_access().passages(query, kind=kind, since=_since(since), limit=limit)
+    if not found:
+        return f"No vault passages match {query!r}."
+    return _dump(
+        [
+            {**node.to_dict(), "section": c.heading, "line": c.line + 1, "text": c.text}
+            for node, c in found
+        ]
+    )
 
 
 @mcp.tool
