@@ -41,6 +41,7 @@ from engineering_hub.config.loader import find_config_file
 from engineering_hub.config.settings import Settings
 from engineering_hub.mcp.blender import mcp as blender_mcp
 from engineering_hub.mcp.rental_scout import mcp as rental_scout_mcp
+from engineering_hub.mcp.vault import mcp as vault_mcp
 from engineering_hub.memory import MemoryService
 
 logger = logging.getLogger(__name__)
@@ -80,7 +81,11 @@ mcp = FastMCP(
     instructions=(
         "Engineering Hub memory tools. Use search_brain to find relevant past work, "
         "browse_recent to see latest activity, capture_note to store observations, "
-        "and get_stats for a database overview. Rental scout tools are mounted "
+        "and get_stats for a database overview. Org-roam vault tools are mounted "
+        "under the vault_ namespace: vault_context for background on a topic, "
+        "vault_search / vault_get / vault_neighbors / vault_timeline to explore, "
+        "vault_unlinked_mentions for link candidates (read-only, private notes "
+        "excluded). Rental scout tools are mounted "
         "under the rental_ namespace (rental_run_scan, rental_get_top_matches, ...). "
         "When blender.enabled is true in config, Blender Lab MCP tools are mounted "
         "under the blender_ namespace (requires Blender 5.1+ with Lab MCP on TCP)."
@@ -90,6 +95,9 @@ mcp = FastMCP(
 
 # Bay Area Rental Scout tools (rental_get_criteria, rental_run_scan, ...)
 mcp.mount(rental_scout_mcp, namespace="rental")
+
+# Read-only org-roam vault tools (vault_search, vault_get, vault_context, ...)
+mcp.mount(vault_mcp, namespace="vault")
 
 _startup_settings = _load_startup_settings()
 if _startup_settings.blender_enabled:

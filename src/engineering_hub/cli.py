@@ -4528,9 +4528,12 @@ def cmd_vault(args: argparse.Namespace) -> int:
     if sub == "usage":
         return _cmd_vault_usage(settings, _out)
 
+    if sub == "export-index":
+        return _cmd_vault_export_index(args, roam_dir, _out)
+
     console.print(
         "[yellow]Usage:[/yellow] engineering-hub vault "
-        "{health|review|postmortem|links|librarian|eval|usage}"
+        "{health|review|postmortem|links|librarian|eval|usage|export-index}"
     )
     return 1
 
@@ -4633,6 +4636,31 @@ def cmd_route(args: argparse.Namespace) -> int:
         )
     for line in decision.explain():
         console.print(escape(line), highlight=False)
+    return 0
+
+
+def _cmd_vault_export_index(args: argparse.Namespace, roam_dir: Path, _out) -> int:
+    """``vault export-index``: write (or --check) the INDEX.md node table."""
+    from engineering_hub.vault.access import VaultAccess
+
+    # No privacy filter: INDEX.md lives inside the vault and lists only titles and IDs.
+    text = VaultAccess(roam_dir).export_index()
+    if args.out == "-":
+        print(text, end="")
+        return 0
+    out_path = Path(args.out).expanduser() if args.out else roam_dir / "INDEX.md"
+    current = out_path.read_text(encoding="utf-8") if out_path.exists() else None
+    if args.check:
+        if current == text:
+            _out(f"{out_path} is up to date.")
+            return 0
+        _out(f"{out_path} is out of date. Run: engineering-hub vault export-index")
+        return 1
+    if current != text:
+        out_path.write_text(text, encoding="utf-8")
+        _out(f"Wrote {out_path}.")
+    else:
+        _out(f"{out_path} already up to date.")
     return 0
 
 
@@ -5815,6 +5843,22 @@ def main() -> int:
     )
     vault_usage.add_argument(
         "--roam-dir", default=None, help=argparse.SUPPRESS
+    )
+
+    vault_export = vault_sub.add_parser(
+        "export-index",
+        help="Write INDEX.md: a grep-able table of every node (ID, title, path, tags, aliases)",
+    )
+    vault_export.add_argument(
+        "--roam-dir", default=None, help="Org-roam root (default: parent of org_journal_dir)"
+    )
+    vault_export.add_argument(
+        "--out", default=None, help="Output file (default: <roam-dir>/INDEX.md; '-' for stdout)"
+    )
+    vault_export.add_argument(
+        "--check",
+        action="store_true",
+        help="Write nothing; exit 1 if the existing file is out of date (for CI)",
     )
 
     # route command (dry run of the cloud hand-off rules)
