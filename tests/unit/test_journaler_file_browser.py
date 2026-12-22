@@ -6,6 +6,8 @@ from datetime import datetime
 from pathlib import Path
 
 from engineering_hub.journaler.file_browser import (
+    _clamp_to_floor,
+    _display_system_path,
     _format_created_at,
     _scan_directory,
     _search_loadable_files,
@@ -35,6 +37,46 @@ def test_scan_directory_includes_hidden_dirs_and_supported_dotfiles(
     hidden_entry = next(entry for entry in entries if entry.name == ".notes.org")
     assert hidden_entry.size == len("* Hidden note\n")
     assert hidden_entry.created_at is not None
+
+
+def test_scan_directory_shows_parent_when_floor_is_above(tmp_path: Path) -> None:
+    child = tmp_path / "notes"
+    child.mkdir()
+    (child / "note.md").write_text("# Note\n", encoding="utf-8")
+
+    entries = _scan_directory(child, Path("/"), frozenset({".md"}))
+
+    assert entries[0].name == "../"
+    assert entries[0].is_dir
+    assert entries[0].path == child.parent
+    assert "note.md" in [entry.name for entry in entries]
+
+
+def test_scan_directory_omits_parent_at_floor(tmp_path: Path) -> None:
+    (tmp_path / "note.md").write_text("# Note\n", encoding="utf-8")
+
+    entries = _scan_directory(tmp_path, tmp_path, frozenset({".md"}))
+
+    assert all(entry.name != "../" for entry in entries)
+    assert "note.md" in [entry.name for entry in entries]
+
+
+def test_clamp_to_floor_stops_at_filesystem_root(tmp_path: Path) -> None:
+    floor = Path("/")
+    assert _clamp_to_floor(tmp_path, floor) == tmp_path.resolve()
+    assert _clamp_to_floor(Path("/"), floor) == Path("/").resolve()
+
+
+def test_display_system_path_uses_tilde_under_home(monkeypatch, tmp_path: Path) -> None:
+    home = tmp_path / "home"
+    home.mkdir()
+    nested = home / "docs"
+    nested.mkdir()
+    monkeypatch.setattr(Path, "home", lambda: home)
+
+    assert _display_system_path(home) == "~"
+    assert _display_system_path(nested) == "~/docs"
+    assert _display_system_path(tmp_path) == str(tmp_path.resolve())
 
 
 def test_format_created_at_uses_iso_date() -> None:
