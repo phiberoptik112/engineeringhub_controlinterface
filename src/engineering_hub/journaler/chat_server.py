@@ -66,6 +66,13 @@ _DISPATCH_SENTINEL_RE = re.compile(
     r"^DISPATCH:\s*(/agent\s+\S+.+)$",
     re.IGNORECASE | re.MULTILINE,
 )
+# The local model asks to hand a job to the cloud: "ESCALATE: /agent <type> ...".
+# It is proposed like a DISPATCH line, with --escalate so routing weighs it.
+_ESCALATE_SENTINEL_RE = re.compile(
+    r"^ESCALATE:\s*(/agent\s+\S+.+)$",
+    re.IGNORECASE | re.MULTILINE,
+)
+_ESCALATE_FLAG_RE = re.compile(r"--escalate\b", re.IGNORECASE)
 
 # Regex to parse: /agent <type> <description> [--project <id>] [--backend <name>]
 _AGENT_CMD_RE = re.compile(
@@ -454,10 +461,17 @@ def _extract_dispatch(response: str) -> tuple[str, str | None]:
     """
     m = _DISPATCH_SENTINEL_RE.search(response)
     if not m:
-        return response, None
+        e = _ESCALATE_SENTINEL_RE.search(response)
+        if not e:
+            return response, None
+        cmd = e.group(1).strip()
+        if not _ESCALATE_FLAG_RE.search(cmd):
+            cmd += " --escalate"
+        return _ESCALATE_SENTINEL_RE.sub("", response).rstrip(), cmd
 
     dispatch_cmd = m.group(1).strip()
-    clean = _DISPATCH_SENTINEL_RE.sub("", response).rstrip()
+    clean = _DISPATCH_SENTINEL_RE.sub("", response)
+    clean = _ESCALATE_SENTINEL_RE.sub("", clean).rstrip()
     return clean, dispatch_cmd
 
 
@@ -474,7 +488,8 @@ def _handle_agent_command(
 ) -> str:
     """Parse and execute a /agent command.
 
-    Syntax: /agent <type> <description> [--project <id>] [--backend mlx|claude] [--web|--no-web]
+    Syntax: /agent <type> <description> [--project <id>] [--backend mlx|claude|<profile>]
+    [--web|--no-web] [--escalate]
     """
     m = _AGENT_CMD_RE.match(message)
     if not m:
@@ -504,6 +519,11 @@ def _handle_agent_command(
     if bm:
         backend = bm.group(1).lower()
         raw_description = _BACKEND_FLAG_RE.sub("", raw_description).strip()
+
+    escalate = False
+    if _ESCALATE_FLAG_RE.search(raw_description):
+        escalate = True
+        raw_description = _ESCALATE_FLAG_RE.sub("", raw_description).strip()
 
     web_search_enabled: bool | None = None
     web_search_required = False
@@ -579,6 +599,7 @@ def _handle_agent_command(
         anthropic_web_search_max_uses=(
             engine.web_search_anthropic_max_uses if engine is not None else 3
         ),
+        escalate=escalate,
     )
 
 

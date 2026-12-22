@@ -4196,6 +4196,79 @@ def _cmd_vault_eval(args: argparse.Namespace, settings, roam_dir: Path, _out) ->
     )
 
 
+def cmd_route(args: argparse.Namespace) -> int:
+    """``route``: dry run of where a job would run (local or cloud) and why.
+
+    Nothing is sent to any model; it only measures the job and applies the
+    ``llm_routing`` rules, privacy rules and spend caps.
+    """
+    import json as _json
+
+    from engineering_hub.llm.profiles import ProfileRegistry
+    from engineering_hub.llm.routing import RoutingRules, estimate_scope, private_material, route
+
+    settings = load_settings(args.config)
+    registry = ProfileRegistry.from_settings(settings)
+    rules = registry.routing if registry.routing is not None else RoutingRules()
+    if args.force:
+        rules.enabled = True
+
+    parts: list[str] = []
+    for raw in args.file or []:
+        path = Path(raw).expanduser()
+        try:
+            text = path.read_text(encoding="utf-8", errors="replace")
+        except OSError as exc:
+            console.print(f"[red]Error:[/red] cannot read {path}: {exc}")
+            return 1
+        parts.append(f"### {path}\n```\n{text}\n```")
+    context = "\n".join(parts)
+    if args.context_tokens:
+        context += " " * (args.context_tokens * 3)
+
+    scope = estimate_scope(
+        rules,
+        args.agent,
+        args.task,
+        context,
+        notes=args.notes if args.notes is not None else len(parts),
+        project=args.project,
+        private_notes=private_material(context, registry.privacy),
+        escalate=args.escalate,
+        tool_calls=args.tool_calls,
+        output_tokens=args.output_tokens,
+    )
+    decision = route(scope, rules, registry)
+
+    if args.json:
+        print(
+            _json.dumps(
+                {
+                    "tier": decision.tier,
+                    "backend": decision.backend,
+                    "reasons": decision.reasons,
+                    "kept_local_because": decision.kept_local_because,
+                    "est_cost_usd": round(decision.est_cost_usd, 4),
+                    "needs_confirm": decision.needs_confirm,
+                    "input_tokens": scope.input_tokens,
+                    "output_tokens": scope.output_tokens,
+                    "notes": scope.notes,
+                    "tool_calls": scope.tool_calls,
+                },
+                indent=2,
+            )
+        )
+        return 0
+    if not rules.enabled:
+        console.print(
+            "[yellow]Routing is off[/yellow] (no llm_routing block, or enabled: false); "
+            "showing the local default. Use --force to try the rules anyway."
+        )
+    for line in decision.explain():
+        console.print(escape(line), highlight=False)
+    return 0
+
+
 def _cmd_vault_usage(settings, _out) -> int:
     """``vault usage``: this month's calls, tokens and estimated cost per profile."""
     from engineering_hub.llm.profiles import ProfileRegistry
@@ -5377,6 +5450,37 @@ def main() -> int:
         "--roam-dir", default=None, help=argparse.SUPPRESS
     )
 
+    # route command (dry run of the cloud hand-off rules)
+    route_parser = subparsers.add_parser(
+        "route",
+        help="Dry run: would this job stay on the local model or go to the cloud, and why",
+    )
+    route_parser.add_argument("task", help="Task description, as you'd give it to /agent")
+    route_parser.add_argument(
+        "--agent", default="research", help="Agent type (default: research)"
+    )
+    route_parser.add_argument("--project", default=None, help="Client project id or name")
+    route_parser.add_argument(
+        "--file", action="append", help="A file the job would read (repeatable)"
+    )
+    route_parser.add_argument(
+        "--notes", type=int, default=None, help="Number of notes the job reads (default: files)"
+    )
+    route_parser.add_argument(
+        "--context-tokens", type=int, default=0, help="Extra context size to assume, in tokens"
+    )
+    route_parser.add_argument("--tool-calls", type=int, default=None, help="Expected tool calls")
+    route_parser.add_argument(
+        "--output-tokens", type=int, default=None, help="Expected answer length in tokens"
+    )
+    route_parser.add_argument(
+        "--escalate", action="store_true", help="As if the local model asked for a hand-off"
+    )
+    route_parser.add_argument(
+        "--force", action="store_true", help="Apply the rules even when llm_routing is off"
+    )
+    route_parser.add_argument("--json", action="store_true", help="Print the decision as JSON")
+
     # memory command
     memory_parser = subparsers.add_parser("memory", help="Inspect the local memory database")
     memory_sub = memory_parser.add_subparsers(dest="memory_command")
@@ -5530,6 +5634,7 @@ def main() -> int:
         "zettel": cmd_zettel,
         "vault": cmd_vault,
         "director": cmd_director,
+        "route": cmd_route,
         "horn": cmd_horn,
         "memory": cmd_memory,
         "weekly-review": cmd_weekly_review,

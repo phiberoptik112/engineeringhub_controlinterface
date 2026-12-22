@@ -367,6 +367,23 @@ The same profiles can point at big local models. What fits, from the model pages
 
 Ollama's own local DeepSeek V4.1 Flash tags are 511 GB (MXFP8), so they don't fit; keep `deepseek-cloud` for the full model. Only one of these big models fits in memory at a time, and macOS lets the GPU use about three quarters of RAM by default. `provider: openai` talks to any OpenAI-compatible `/v1/chat/completions` server, with tool calls, so `/agent blender --backend deepseek-local` works too once the server is running.
 
+#### Handing big jobs to the cloud
+
+With an `llm_routing` block (see `config/config.example.yaml`), `/agent` jobs with the default `--backend auto` stay on the local model unless they are measurably big: more than about 32k tokens to read, more than 20 loaded notes, a long tool loop (`@blender` is assumed to need about 12 calls) or a long draft. Then they go to `cloud_profile`, but only when:
+
+- no loaded file is private (`llm_privacy` tags or folders),
+- the job has no `--project`, or that project is in `cloud_projects` (this also applies to an explicit `--backend <cloud profile>`),
+- the estimated cost is under `run_cap_usd`, and today's and this month's spend stay under `daily_cap_usd` and the profile's `monthly_cap_usd`.
+
+A one-off job estimated above `confirm_above_usd` doesn't run; the reply gives the exact `/agent ... --backend deepseek-cloud` command to send if you want it. Unattended background work runs such jobs locally instead. The local model can ask for a hand-off with an `ESCALATE: /agent ...` line, proposed like `DISPATCH:`; the same checks apply. Cloud runs get a short hand-off brief, and the reply lists any `[[id:…]]` or `[[file:…]]` link in the answer that doesn't resolve locally.
+
+Check a decision without running anything:
+
+```bash
+engineering-hub route "summarize every journal note on impact testing" --notes 40
+engineering-hub route "build the lab room scene" --agent blender --json
+```
+
 ## Project Structure
 
 ```text

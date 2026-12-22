@@ -789,6 +789,12 @@ class Settings(BaseSettings):
         "fallback, prices, monthly cap). Director jobs, vault commands and /agent "
         "pick one by name; empty = everything uses llm_provider as before.",
     )
+    llm_routing: dict[str, Any] = Field(
+        default_factory=dict,
+        description="When a job leaves the local model for a cloud profile: thresholds, "
+        "per-run and daily caps, confirm amount and allowed client projects "
+        "(see engineering_hub.llm.routing). Empty = no automatic hand-off.",
+    )
     llm_private_tags: list[str] = Field(
         default_factory=lambda: ["private"],
         description="Notes with any of these filetags are never sent to a cloud profile",
@@ -1604,6 +1610,8 @@ class Settings(BaseSettings):
             flat_config["llm_profiles"] = {
                 str(k): dict(v or {}) for k, v in config["llm_profiles"].items()
             }
+        if isinstance(config.get("llm_routing"), dict):
+            flat_config["llm_routing"] = dict(config["llm_routing"])
         if isinstance(config.get("llm_privacy"), dict):
             priv = config["llm_privacy"]
             if priv.get("private_tags") is not None:
