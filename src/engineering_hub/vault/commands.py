@@ -26,6 +26,35 @@ from engineering_hub.vault.review import (
 Printer = Callable[[str], None]
 
 
+def _model_index(
+    roam_dir: Path, backend_factory: object, out: Printer
+) -> tuple[VaultIndex, VaultIndex]:
+    """Build the index a model job may read, plus the full index.
+
+    When *backend_factory* is a cloud model profile, notes marked private
+    (``llm_privacy`` tags or folders) are left out of the first index so they
+    never reach the cloud.  Local models and the global provider see everything.
+    """
+    from engineering_hub.llm.profiles import guard_index
+
+    full = VaultIndex.build(roam_dir)
+    index, dropped = guard_index(full, backend_factory)
+    if dropped:
+        out(f"Cloud model: leaving out {len(dropped)} private note(s).")
+    return index, full
+
+
+def _private_miss(full: VaultIndex, query: str) -> str:
+    """Why a query found nothing in the guarded index, when it was private."""
+    note = full.find(query)
+    if note is None:
+        return f"no note matches {query!r} (try a path, ID, title or alias)"
+    return (
+        f"{note.path} is marked private, so it can't go to a cloud model. "
+        "Pick a local profile with --model."
+    )
+
+
 def run_health(
     roam_dir: Path,
     *,
@@ -78,10 +107,10 @@ def run_note_review(
     if not roam_dir.is_dir():
         out(f"Error: roam directory not found: {roam_dir}")
         return 1
-    index = VaultIndex.build(roam_dir)
+    index, full_index = _model_index(roam_dir, backend_factory, out)
     note = index.find(note_query)
     if note is None:
-        out(f"Error: no note matches {note_query!r} (try a path, ID, title or alias)")
+        out(f"Error: {_private_miss(full_index, note_query)}")
         return 1
 
     try:
@@ -310,12 +339,12 @@ def run_postmortem_draft(
     if d_start is None or d_end is None:
         out("Error: --from and --to must be YYYY-MM-DD dates")
         return 1
-    index = VaultIndex.build(roam_dir)
+    index, full_index = _model_index(roam_dir, backend_factory, out)
     prep_notes = []
     for q in prep_queries or []:
         note = index.find(q)
         if note is None:
-            out(f"Error: no note matches {q!r}")
+            out(f"Error: {_private_miss(full_index, q)}")
             return 1
         prep_notes.append(note)
     try:
@@ -414,7 +443,7 @@ def run_postmortem_patterns(
     if since and since_d is None:
         out("Error: --since must be a YYYY-MM-DD date")
         return 1
-    index = VaultIndex.build(roam_dir)
+    index, _ = _model_index(roam_dir, backend_factory, out)
     pms = collect_postmortems(index, kind=kind, since=since_d, limit=limit)
     if not pms:
         out("No post-mortem notes found. Create one with: vault postmortem new \"<title>\"")
@@ -525,7 +554,7 @@ def run_link_suggest(
         out("Error: --max-context-tokens must be at least 2000")
         return 1
 
-    index = VaultIndex.build(roam_dir)
+    index, full_index = _model_index(roam_dir, backend_factory, out)
     stats = TermStats(index)
     out_dir = Path(out_dir).expanduser()
 
@@ -534,7 +563,7 @@ def run_link_suggest(
         for q in note_queries:
             note = index.find(q)
             if note is None:
-                out(f"Error: no note matches {q!r} (try a path, ID, title or alias)")
+                out(f"Error: {_private_miss(full_index, q)}")
                 return 1
             notes.append(note)
         available = len(notes)
@@ -769,7 +798,7 @@ def run_librarian(
         out("Error: --since is after --until")
         return 1
 
-    index = VaultIndex.build(roam_dir)
+    index, _ = _model_index(roam_dir, backend_factory, out)
     out_dir = Path(out_dir).expanduser()
     briefed = {} if redo else load_briefed(out_dir)
 

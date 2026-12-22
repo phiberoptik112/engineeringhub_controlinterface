@@ -8,6 +8,84 @@
 #   "ollama"    — Local/networked Ollama server (works in Docker containers)
 llm_provider: "anthropic"
 
+# ── Model profiles (optional) ─────────────────────────────────────
+# Named models that director jobs (`model:`), vault commands (`--model`),
+# `vault eval --models` and `/agent ... --backend <name>` can pick, while
+# everything else keeps using llm_provider above. A profile whose model tag
+# ends in "cloud" (or provider anthropic, an openai host that isn't localhost,
+# or cloud: true) sends prompts off this machine: notes matched by llm_privacy
+# are never sent to it.
+#
+# Ollama Cloud setup on the Mac (once): `ollama signin`, then
+# `ollama pull deepseek-v4.1-flash:cloud`. Calls still go to the local Ollama
+# at ollama.host, which forwards them. Prices are per million tokens and are
+# only used for the usage log and the monthly cap (`vault usage`).
+# llm_profiles:
+#   qwen-local:
+#     provider: mlx
+#     model: "mlx-community/Qwen3.5-35B-A3B-4bit"
+#   deepseek-cloud:
+#     provider: ollama
+#     model: "deepseek-v4.1-flash:cloud"
+#     think: true                 # or false / "low" / "high"; omit for the model default
+#     max_input_tokens: 200000    # director jobs' default max_context_tokens
+#     response_tokens: 8000
+#     timeout: 300
+#     price_in_per_m: 0.30
+#     price_out_per_m: 1.20
+#     monthly_cap_usd: 5          # stop calling it this month once reached
+#     fallback: qwen-local        # on errors or the cap (never local -> cloud)
+#
+#   # --- Large local models for a 128 GB Mac (sizes from ollama.com, Dec 2026) ---
+#   qwen-122b:                    # `ollama pull qwen3.5:122b-a10b`: 81 GB, images + tools
+#     provider: ollama
+#     model: "qwen3.5:122b-a10b"
+#     max_input_tokens: 32000     # keep context modest: the weights already use ~81 GB
+#     response_tokens: 6000
+#     timeout: 600
+#   gpt-oss-120b:                 # `ollama pull gpt-oss:120b`: 65 GB, text + tools
+#     provider: ollama
+#     model: "gpt-oss:120b"
+#     timeout: 600
+#   # DeepSeek on the Mac itself, served by llama-server, oMLX or LM Studio
+#   # (any OpenAI-compatible /v1 server). A host other than localhost counts
+#   # as cloud unless you add `cloud: false`.
+#   deepseek-local:
+#     provider: openai
+#     host: "http://localhost:8080/v1"   # llama-server's default; oMLX uses :8000/v1
+#     model: "deepseek-v4.1-flash"       # whatever name the server lists at /v1/models
+#     think: "high"                      # sent as reasoning_effort; omit for the default
+#     timeout: 1800                      # SSD-streamed builds are slow
+#     max_input_tokens: 32000
+#     response_tokens: 8000
+#     # api_key_env: MY_SERVER_TOKEN     # only if the server wants a bearer token
+#
+# llm_privacy:
+#   private_tags: ["private"]     # #+filetags that keep a note off cloud profiles
+#   private_dirs: []              # vault-relative folders, e.g. ["personal", "health"]
+
+# Cloud hand-off: `/agent ... --backend auto` (the default) stays on the local
+# model unless the job is measurably big, then goes to cloud_profile, after the
+# privacy, client-project and spend checks. One-off jobs over confirm_above_usd
+# wait for you to resend them with --backend <cloud profile>. Client projects
+# (--project) never go to a cloud profile unless listed in cloud_projects, even
+# with an explicit --backend. Try it without running anything:
+#   engineering-hub route "summarize every note on impact testing" --notes 40
+# llm_routing:
+#   enabled: true
+#   local_profile: qwen-122b        # omit to keep journaler's default backend
+#   cloud_profile: deepseek-cloud
+#   max_local_input_tokens: 32000
+#   max_local_notes: 20
+#   max_local_tool_calls: 8
+#   max_local_output_tokens: 4000
+#   confirm_above_usd: 0.25
+#   run_cap_usd: 0.50
+#   daily_cap_usd: 1.00             # per cloud profile, UTC day
+#   cloud_projects: []              # client projects allowed in the cloud
+#   agent_tool_calls: {blender: 12}
+#   agent_output_tokens: {technical-writer: 6000}
+
 django:
   # Django consultingmanager API URL
   api_url: "http://localhost:8000/api"
@@ -216,6 +294,8 @@ director:
   #      cooldown_days: 30, min_words: 80, skip_dirs: [timesheets]}
   #   - {name: postmortem-patterns, job: postmortem-patterns, every: weekly, weekday: sun, at: "03:00"}
   #   - {name: health-every-6h, job: vault-health, every: 6h, enabled: false}
+  # Any LLM job can run on a model profile, e.g. the librarian on DeepSeek:
+  #   - {name: librarian, job: librarian, every: daily, at: "06:30", model: deepseek-cloud}
 
 # ── PDF reference corpus (libraryfiles-corpus) ───────────────────
 # Install in the same venv: pip install -e /path/to/libraryfiles_corpus

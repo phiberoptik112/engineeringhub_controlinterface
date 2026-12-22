@@ -287,6 +287,15 @@ class JournalerConfig:
         return self.output_limit or OutputLimitConfig()
 
 
+def _profile_registry(settings):
+    """The llm_profiles registry for delegation, or None."""
+    if settings is None or not getattr(settings, "llm_profiles", None):
+        return None
+    from engineering_hub.llm.profiles import ProfileRegistry
+
+    return ProfileRegistry.from_settings(settings)
+
+
 def _build_backend_from_config(config: JournalerConfig):
     """Build the Journaler LM backend (HTTP mlx_lm.server or in-process)."""
     from engineering_hub.journaler.model_profiles import (
@@ -462,6 +471,7 @@ def run_daemon(config: JournalerConfig, settings: Settings | None = None) -> Non
             if settings is not None else None
         ),
         org_journal_dir=settings.org_journal_dir if settings is not None else None,
+        profile_registry=_profile_registry(settings),
         corpus_service=config.corpus_service,
         memory_service=config.memory_service,
     )
@@ -1383,6 +1393,7 @@ def _background_work_tick(
             task.description,
             backend=config.background_work_agent_backend,
             journaler_context=enriched_context,
+            unattended=True,
         )
     except Exception as exc:
         logger.warning("Background work task failed: %s", exc)

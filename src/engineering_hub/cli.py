@@ -3001,6 +3001,7 @@ def cmd_journaler(args: argparse.Namespace) -> int:
             proposal_dir=settings.zettelkasten_resolved_proposal_dir,
             zettel_state_path=settings.journaler_state_dir / "zettelkasten_state.json",
             org_journal_dir=settings.org_journal_dir,
+            profile_registry=_profile_registry(settings),
             corpus_service=config.corpus_service,
             memory_service=config.memory_service,
         )
@@ -3306,6 +3307,7 @@ def cmd_journaler(args: argparse.Namespace) -> int:
             proposal_dir=settings.zettelkasten_resolved_proposal_dir,
             zettel_state_path=settings.journaler_state_dir / "zettelkasten_state.json",
             org_journal_dir=settings.org_journal_dir,
+            profile_registry=_profile_registry(settings),
             corpus_service=config.corpus_service,
             memory_service=config.memory_service,
         )
@@ -3398,6 +3400,7 @@ def cmd_journaler(args: argparse.Namespace) -> int:
                     proposal_dir=settings.zettelkasten_resolved_proposal_dir,
                     zettel_state_path=settings.journaler_state_dir / "zettelkasten_state.json",
                     org_journal_dir=settings.org_journal_dir,
+                    profile_registry=_profile_registry(settings),
                     corpus_service=config.corpus_service,
                     memory_service=config.memory_service,
                 )
@@ -3650,6 +3653,7 @@ def cmd_journaler(args: argparse.Namespace) -> int:
                 proposal_dir=settings.zettelkasten_resolved_proposal_dir,
                 zettel_state_path=settings.journaler_state_dir / "zettelkasten_state.json",
                 org_journal_dir=settings.org_journal_dir,
+                profile_registry=_profile_registry(settings),
             )
         except Exception as exc:
             console.print(f"[red]Error:[/red] Could not initialise agent delegator: {exc}")
@@ -4416,6 +4420,47 @@ def _propose_zettelkasten_notes(
     )
 
 
+def _profile_registry(settings):
+    """The ``llm_profiles`` registry, or None when no profiles are configured."""
+    if not getattr(settings, "llm_profiles", None):
+        return None
+    from engineering_hub.llm.profiles import ProfileRegistry
+
+    return ProfileRegistry.from_settings(settings)
+
+
+def _vault_backend(args: argparse.Namespace, settings, *, use: bool = True):
+    """Backend factory and label for a vault command.
+
+    ``--model <profile>`` picks a named ``llm_profiles`` entry (cloud profiles
+    also turn on the private-note guard, even for ``--dry-run``); otherwise the
+    global ``llm_provider`` is used.  Returns ``(factory, label, error_code)``.
+    """
+    if not use:
+        return None, "", None
+    name = getattr(args, "model", None)
+    if name:
+        from engineering_hub.llm.profiles import ProfileRegistry
+
+        registry = ProfileRegistry.from_settings(settings)
+        if name not in registry:
+            known = ", ".join(registry.names()) or "none configured"
+            console.print(f"[red]Error:[/red] unknown model profile {name!r} (profiles: {known})")
+            return None, "", 1
+        factory = registry.factory(name)
+        return factory, factory.profile.label, None
+    if getattr(args, "dry_run", False):
+        return None, settings.llm_provider, None
+    if err := _validate_llm_settings(settings):
+        return None, "", err
+    from engineering_hub.agents.backends import create_backend
+
+    def backend_factory():
+        return create_backend(settings)
+
+    return backend_factory, settings.llm_provider, None
+
+
 def cmd_vault(args: argparse.Namespace) -> int:
     """Vault health report and on-demand LLM note review (read-only on notes)."""
     from engineering_hub.vault.commands import run_health, run_note_review
@@ -4442,14 +4487,9 @@ def cmd_vault(args: argparse.Namespace) -> int:
         )
 
     if sub == "review":
-        backend_factory = None
-        if not args.dry_run:
-            if err := _validate_llm_settings(settings):
-                return err
-            from engineering_hub.agents.backends import create_backend
-
-            def backend_factory():
-                return create_backend(settings)
+        backend_factory, model_label, err = _vault_backend(args, settings, use=True)
+        if err:
+            return err
 
         out_dir = (
             Path(args.out_dir).expanduser()
@@ -4469,7 +4509,7 @@ def cmd_vault(args: argparse.Namespace) -> int:
             response_tokens=args.response_tokens,
             dry_run=args.dry_run,
             prompt_out=Path(args.prompt_out) if args.prompt_out else None,
-            model_label=settings.llm_provider,
+            model_label=model_label,
             out=_out,
         )
 
@@ -4482,10 +4522,138 @@ def cmd_vault(args: argparse.Namespace) -> int:
     if sub == "librarian":
         return _cmd_vault_librarian(args, settings, roam_dir, _out)
 
+    if sub == "eval":
+        return _cmd_vault_eval(args, settings, roam_dir, _out)
+
+    if sub == "usage":
+        return _cmd_vault_usage(settings, _out)
+
     console.print(
-        "[yellow]Usage:[/yellow] engineering-hub vault {health|review|postmortem|links|librarian}"
+        "[yellow]Usage:[/yellow] engineering-hub vault "
+        "{health|review|postmortem|links|librarian|eval|usage}"
     )
     return 1
+
+
+def _cmd_vault_eval(args: argparse.Namespace, settings, roam_dir: Path, _out) -> int:
+    """``vault eval``: same notes, several model profiles, one side-by-side file."""
+    from engineering_hub.llm.profiles import ProfileRegistry, parse_model_list
+    from engineering_hub.vault.model_eval import run_model_eval
+
+    registry = ProfileRegistry.from_settings(settings)
+    names = parse_model_list(args.models)
+    unknown = [n for n in names if n not in registry]
+    if unknown:
+        known = ", ".join(registry.names()) or "none configured"
+        console.print(
+            f"[red]Error:[/red] unknown model profile(s): {', '.join(unknown)} (profiles: {known})"
+        )
+        return 1
+    out_dir = Path(args.out_dir).expanduser() if args.out_dir else settings.output_dir / "model-evals"
+    return run_model_eval(
+        roam_dir,
+        args.note,
+        models={n: registry.factory(n) for n in names},
+        out_dir=out_dir,
+        prompts_dir=settings.prompts_dir,
+        max_context_tokens=args.max_context_tokens,
+        response_tokens=args.response_tokens,
+        seed=args.seed,
+        out=_out,
+    )
+
+
+def cmd_route(args: argparse.Namespace) -> int:
+    """``route``: dry run of where a job would run (local or cloud) and why.
+
+    Nothing is sent to any model; it only measures the job and applies the
+    ``llm_routing`` rules, privacy rules and spend caps.
+    """
+    import json as _json
+
+    from engineering_hub.llm.profiles import ProfileRegistry
+    from engineering_hub.llm.routing import RoutingRules, estimate_scope, private_material, route
+
+    settings = load_settings(args.config)
+    registry = ProfileRegistry.from_settings(settings)
+    rules = registry.routing if registry.routing is not None else RoutingRules()
+    if args.force:
+        rules.enabled = True
+
+    parts: list[str] = []
+    for raw in args.file or []:
+        path = Path(raw).expanduser()
+        try:
+            text = path.read_text(encoding="utf-8", errors="replace")
+        except OSError as exc:
+            console.print(f"[red]Error:[/red] cannot read {path}: {exc}")
+            return 1
+        parts.append(f"### {path}\n```\n{text}\n```")
+    context = "\n".join(parts)
+    if args.context_tokens:
+        context += " " * (args.context_tokens * 3)
+
+    scope = estimate_scope(
+        rules,
+        args.agent,
+        args.task,
+        context,
+        notes=args.notes if args.notes is not None else len(parts),
+        project=args.project,
+        private_notes=private_material(context, registry.privacy),
+        escalate=args.escalate,
+        tool_calls=args.tool_calls,
+        output_tokens=args.output_tokens,
+    )
+    decision = route(scope, rules, registry)
+
+    if args.json:
+        print(
+            _json.dumps(
+                {
+                    "tier": decision.tier,
+                    "backend": decision.backend,
+                    "reasons": decision.reasons,
+                    "kept_local_because": decision.kept_local_because,
+                    "est_cost_usd": round(decision.est_cost_usd, 4),
+                    "needs_confirm": decision.needs_confirm,
+                    "input_tokens": scope.input_tokens,
+                    "output_tokens": scope.output_tokens,
+                    "notes": scope.notes,
+                    "tool_calls": scope.tool_calls,
+                },
+                indent=2,
+            )
+        )
+        return 0
+    if not rules.enabled:
+        console.print(
+            "[yellow]Routing is off[/yellow] (no llm_routing block, or enabled: false); "
+            "showing the local default. Use --force to try the rules anyway."
+        )
+    for line in decision.explain():
+        console.print(escape(line), highlight=False)
+    return 0
+
+
+def _cmd_vault_usage(settings, _out) -> int:
+    """``vault usage``: this month's calls, tokens and estimated cost per profile."""
+    from engineering_hub.llm.profiles import ProfileRegistry
+
+    registry = ProfileRegistry.from_settings(settings)
+    log = registry.usage_log
+    rows = log.summary() if log is not None else {}
+    if not rows:
+        _out("No metered model calls this month (only --model / model: profile calls are logged).")
+        return 0
+    for name, r in sorted(rows.items()):
+        cap = registry.profiles[name].monthly_cap_usd if name in registry else None
+        cap_text = f" of ${cap:.2f} cap" if cap is not None else ""
+        _out(
+            f"{name}: {int(r['calls'])} calls, {int(r['prompt_tokens'])} in / "
+            f"{int(r['output_tokens'])} out tokens, ${r['cost_usd']:.4f}{cap_text}"
+        )
+    return 0
 
 
 def _cmd_vault_librarian(args: argparse.Namespace, settings, roam_dir: Path, _out) -> int:
@@ -4493,14 +4661,9 @@ def _cmd_vault_librarian(args: argparse.Namespace, settings, roam_dir: Path, _ou
     from engineering_hub.vault.commands import run_librarian
 
     use_model = not args.no_llm
-    backend_factory = None
-    if use_model and not args.dry_run:
-        if err := _validate_llm_settings(settings):
-            return err
-        from engineering_hub.agents.backends import create_backend
-
-        def backend_factory():
-            return create_backend(settings)
+    backend_factory, model_label, err = _vault_backend(args, settings, use=use_model)
+    if err:
+        return err
 
     out_dir = Path(args.out_dir).expanduser() if args.out_dir else settings.output_dir / "librarian"
     return run_librarian(
@@ -4521,7 +4684,7 @@ def _cmd_vault_librarian(args: argparse.Namespace, settings, roam_dir: Path, _ou
         response_tokens=args.response_tokens,
         dry_run=args.dry_run,
         prompt_out=Path(args.prompt_out) if args.prompt_out else None,
-        model_label=settings.llm_provider,
+        model_label=model_label,
         digest_dir=None if args.no_digest or args.topic else settings.journaler_state_dir,
         out=_out,
     )
@@ -4536,14 +4699,9 @@ def _cmd_vault_links(args: argparse.Namespace, settings, roam_dir: Path, _out) -
         return run_links_accepted(roam_dir, Path(args.review_file), out=_out)
     if links_sub == "suggest":
         use_model = not args.no_llm
-        backend_factory = None
-        if use_model and not args.dry_run:
-            if err := _validate_llm_settings(settings):
-                return err
-            from engineering_hub.agents.backends import create_backend
-
-            def backend_factory():
-                return create_backend(settings)
+        backend_factory, model_label, err = _vault_backend(args, settings, use=use_model)
+        if err:
+            return err
 
         out_dir = (
             Path(args.out_dir).expanduser()
@@ -4572,7 +4730,7 @@ def _cmd_vault_links(args: argparse.Namespace, settings, roam_dir: Path, _out) -
             response_tokens=args.response_tokens,
             dry_run=args.dry_run,
             prompt_out=Path(args.prompt_out) if args.prompt_out else None,
-            model_label=settings.llm_provider,
+            model_label=model_label,
             out=_out,
         )
     console.print("[yellow]Usage:[/yellow] engineering-hub vault links {suggest|accepted}")
@@ -4610,14 +4768,9 @@ def _cmd_vault_postmortem(args: argparse.Namespace, settings, roam_dir: Path, _o
             roam_dir, pending_only=True, outcome_after_days=args.outcome_after_days, out=_out
         )
     if pm_sub in ("draft", "patterns"):
-        backend_factory = None
-        if not args.dry_run:
-            if err := _validate_llm_settings(settings):
-                return err
-            from engineering_hub.agents.backends import create_backend
-
-            def backend_factory():
-                return create_backend(settings)
+        backend_factory, model_label, err = _vault_backend(args, settings, use=True)
+        if err:
+            return err
 
         common = dict(
             backend_factory=backend_factory,
@@ -4626,7 +4779,7 @@ def _cmd_vault_postmortem(args: argparse.Namespace, settings, roam_dir: Path, _o
             response_tokens=args.response_tokens,
             dry_run=args.dry_run,
             prompt_out=Path(args.prompt_out) if args.prompt_out else None,
-            model_label=settings.llm_provider,
+            model_label=model_label,
             out=_out,
         )
         if pm_sub == "draft":
@@ -4820,7 +4973,10 @@ def cmd_director(args: argparse.Namespace) -> int:
     )
     backend_factory = None
     if sub in ("run", "start") and not getattr(args, "dry_run", False):
-        if any(s.enabled and s.uses_llm for s in specs) and _validate_llm_settings(settings) is None:
+        needs_global = any(
+            s.enabled and s.uses_llm and not s.options.get("model") for s in specs
+        )
+        if needs_global and _validate_llm_settings(settings) is None:
             from engineering_hub.agents.backends import create_backend
 
             def backend_factory():
@@ -4837,6 +4993,7 @@ def cmd_director(args: argparse.Namespace) -> int:
         prompts_dir=settings.prompts_dir,
         model_label=settings.llm_provider,
         quiet_seconds=settings.director_quiet_seconds,
+        profiles=_profile_registry(settings),
     )
 
     if sub == "status":
@@ -5376,6 +5533,11 @@ def main() -> int:
         if not llm:
             return
         p.add_argument(
+            "--model",
+            default=None,
+            help="Model profile from llm_profiles (e.g. deepseek-cloud); default: llm_provider",
+        )
+        p.add_argument(
             "--max-context-tokens",
             type=int,
             default=12_000,
@@ -5615,6 +5777,77 @@ def main() -> int:
         help="Override llm_provider from config",
     )
 
+    _model_help = "Model profile from llm_profiles (e.g. deepseek-cloud); default: llm_provider"
+    for _p in (vault_review, links_suggest, vault_lib):
+        _p.add_argument("--model", default=None, help=_model_help)
+
+    vault_eval = vault_sub.add_parser(
+        "eval",
+        help="Review the same notes with several model profiles, side by side (blind A/B)",
+    )
+    vault_eval.add_argument(
+        "--note", action="append", required=True, help="Note path, ID, title or alias (repeatable)"
+    )
+    vault_eval.add_argument(
+        "--models",
+        required=True,
+        help="Comma-separated profile names from llm_profiles, e.g. qwen-local,deepseek-cloud",
+    )
+    vault_eval.add_argument(
+        "--max-context-tokens",
+        type=int,
+        default=12_000,
+        help="Input budget, the same for every model (default 12000)",
+    )
+    vault_eval.add_argument(
+        "--response-tokens", type=int, default=4_000, help="Max tokens for each answer"
+    )
+    vault_eval.add_argument("--seed", type=int, default=None, help="Fix the A/B shuffle")
+    vault_eval.add_argument(
+        "--out-dir", default=None, help="Where eval files go (default: outputs/model-evals)"
+    )
+    vault_eval.add_argument(
+        "--roam-dir", default=None, help="Org-roam root (default: parent of org_journal_dir)"
+    )
+
+    vault_usage = vault_sub.add_parser(
+        "usage", help="This month's model calls, tokens and estimated cost per profile"
+    )
+    vault_usage.add_argument(
+        "--roam-dir", default=None, help=argparse.SUPPRESS
+    )
+
+    # route command (dry run of the cloud hand-off rules)
+    route_parser = subparsers.add_parser(
+        "route",
+        help="Dry run: would this job stay on the local model or go to the cloud, and why",
+    )
+    route_parser.add_argument("task", help="Task description, as you'd give it to /agent")
+    route_parser.add_argument(
+        "--agent", default="research", help="Agent type (default: research)"
+    )
+    route_parser.add_argument("--project", default=None, help="Client project id or name")
+    route_parser.add_argument(
+        "--file", action="append", help="A file the job would read (repeatable)"
+    )
+    route_parser.add_argument(
+        "--notes", type=int, default=None, help="Number of notes the job reads (default: files)"
+    )
+    route_parser.add_argument(
+        "--context-tokens", type=int, default=0, help="Extra context size to assume, in tokens"
+    )
+    route_parser.add_argument("--tool-calls", type=int, default=None, help="Expected tool calls")
+    route_parser.add_argument(
+        "--output-tokens", type=int, default=None, help="Expected answer length in tokens"
+    )
+    route_parser.add_argument(
+        "--escalate", action="store_true", help="As if the local model asked for a hand-off"
+    )
+    route_parser.add_argument(
+        "--force", action="store_true", help="Apply the rules even when llm_routing is off"
+    )
+    route_parser.add_argument("--json", action="store_true", help="Print the decision as JSON")
+
     # memory command
     memory_parser = subparsers.add_parser("memory", help="Inspect the local memory database")
     memory_sub = memory_parser.add_subparsers(dest="memory_command")
@@ -5768,6 +6001,7 @@ def main() -> int:
         "zettel": cmd_zettel,
         "vault": cmd_vault,
         "director": cmd_director,
+        "route": cmd_route,
         "horn": cmd_horn,
         "memory": cmd_memory,
         "weekly-review": cmd_weekly_review,
