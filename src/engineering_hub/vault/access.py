@@ -339,7 +339,9 @@ class VaultAccess:
         if not (self.embed_in_background and self.embedder is not None):
             return
         with self._embed_lock:
-            if self._embed_thread is not None and self._embed_thread.is_alive():
+            # The worker clears _embed_thread under this lock when it decides to
+            # stop, so a sync can never slip in between "nothing left" and exit.
+            if self._embed_thread is not None:
                 self._embed_again = True
                 return
             # After a failure (Ollama not running), wait before trying again.
@@ -353,20 +355,25 @@ class VaultAccess:
     def _embed_worker(self) -> None:
         assert self.embedder is not None
         while True:
-            self._embed_again = False
+            with self._embed_lock:
+                self._embed_again = False
             try:
                 n = self.store.embed_pending(self.embedder)
             except Exception as exc:  # noqa: BLE001 - background thread must not die loudly
                 self.embed_error = str(exc)
                 self._embed_failed_at = time.monotonic()
                 logger.warning("Vault embedding paused: %s", exc)
+                with self._embed_lock:
+                    self._embed_thread = None
                 return
             self.embed_error = None
             self._embed_failed_at = None
             if n:
                 logger.info("Embedded %d vault passages", n)
-            if not self._embed_again:
-                return
+            with self._embed_lock:
+                if not self._embed_again:
+                    self._embed_thread = None
+                    return
 
     def wait_for_embeddings(self, timeout: float | None = None) -> None:
         """Block until the background embedding thread is idle (tests, CLI)."""

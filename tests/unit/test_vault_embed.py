@@ -389,3 +389,17 @@ def test_cosine_sanity():
     a, b = e.embed_query("speaker"), e.embed_query("transducer")
     dot = sum(x * y for x, y in zip(a, b, strict=True))
     assert math.isclose(dot / (math.sqrt(sum(x * x for x in a)) ** 2), 1.0)
+
+
+def test_vector_cache_sees_other_processes(vault, tmp_path):
+    """A long-running server must see vectors another process wrote to vault.db."""
+    db = tmp_path / "vault.db"
+    server = _access(vault, db_path=db, privacy=PrivacyRules(tags=["private"]))
+    server.embed(limit=1)  # newest passage only: horn.org is not embedded yet
+    assert server.search("transducer", mode="semantic") == []
+
+    cli = _access(vault, db_path=db)
+    cli.embed()  # e.g. `engineering-hub vault embed` in a terminal
+    hits = server.search("transducer", mode="semantic")
+    assert hits and hits[0].node.path == "projects/horn.org"
+

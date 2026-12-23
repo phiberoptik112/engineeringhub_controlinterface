@@ -283,7 +283,7 @@ class VaultStore:
         self.conn.executescript(_VECTORS_SCHEMA)
         # Bumped whenever chunks or vectors change; invalidates the vector matrix.
         self._generation = 0
-        self._matrix: dict[str, tuple[int, Any, Any]] = {}
+        self._matrix: dict[str, tuple[tuple[Any, ...], Any, Any]] = {}
 
     def close(self) -> None:
         self.conn.close()
@@ -590,8 +590,16 @@ class VaultStore:
         """(chunk ids, unit vectors) for every chunk with a vector for *model*."""
         import numpy as np
 
+        # Another process (the CLI, a second server) may have written vault.db,
+        # so the cache key includes the tables' state, not just our own counter.
+        state = (self._generation, *self.conn.execute(
+            "SELECT (SELECT COUNT(*) FROM vectors WHERE model = ?), "
+            "(SELECT MAX(rowid) FROM vectors), (SELECT COUNT(*) FROM chunks), "
+            "(SELECT MAX(id) FROM chunks)",
+            (model,),
+        ).fetchone())
         cached = self._matrix.get(model)
-        if cached is not None and cached[0] == self._generation:
+        if cached is not None and cached[0] == state:
             return cached[1], cached[2]
         rows = self.conn.execute(
             "SELECT c.id, v.dim, v.vec FROM chunks c JOIN vectors v "
@@ -606,7 +614,7 @@ class VaultStore:
             mat = np.frombuffer(b"".join(r[2] for r in rows), dtype=np.float32).reshape(
                 len(rows), dims.pop()
             )
-        self._matrix[model] = (self._generation, ids, mat)
+        self._matrix[model] = (state, ids, mat)
         return ids, mat
 
     def vector_search(
