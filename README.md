@@ -328,7 +328,34 @@ The topic and up to `--passages` (default 8) passages go to the model in one cal
 
 Briefs go to `outputs/librarian/librarian-<timestamp>.org` with a JSON sidecar, with `[[id:...]]` links to each passage's note or heading. Topics already briefed and unchanged are skipped (`outputs/librarian/briefed.json`; `--redo` to brief them again). A short digest goes to `.journaler/librarian/<date>.md` and the Journaler adds it to its chat context, so you can ask about what came up. The director runs it every morning (`librarian` job below) and queues one report per topic that found something. Edit the system prompt in `prompts/librarian.txt`.
 
-### 11. Model Profiles: DeepSeek on Ollama Cloud, Qwen Locally
+### 11. Vault Tools for Agents (MCP) and INDEX.md
+
+`engineering-hub mcp-server` mounts read-only vault tools under the `vault_` namespace, so Claude Code, Claude Desktop or Cursor can query the vault directly, without grepping files:
+
+| Tool | What it returns |
+|---|---|
+| `vault_context` | A markdown pack on a topic, sized to a character budget: the node, its recent journal sections newest first, and a line on each linked note. Falls back to search hits. Start here. |
+| `vault_search` | Nodes ranked by title/alias, tag and body matches, with snippets. Filters: `kind`, `since`, `tags`. |
+| `vault_get` | One node by ID, path, title or alias (heading nodes too), with its text, links and backlinks. |
+| `vault_neighbors` | Outgoing links and backlinks. |
+| `vault_timeline` | Journal sections that link to or name a node, newest first. A `** Resonance` heading counts when "Resonance" is the node's title or alias. |
+| `vault_unlinked_mentions` | Places in a note that name another node without linking it. |
+
+Every result carries the node's org-roam ID and a ready-made `[[id:...][title]]` link. Notes covered by `llm_privacy` (private tags or folders) are always left out, because MCP callers are usually cloud models. Sections agents write (Morning Briefing, Topic Finder and the rest of the librarian's list) are skipped in timelines and context packs. The index refreshes itself when any `.org` file changes. The vault root is the parent of `org_journal_dir`; set `ENGINEERING_HUB_VAULT_ROOT` to override it.
+
+Claude Code: `claude mcp add engineering-brain -- /path/to/.venv/bin/engineering-hub mcp-server`.
+
+For agents that only have the repository, write a flat node table they can grep:
+
+```bash
+engineering-hub vault export-index            # writes <roam-dir>/INDEX.md
+engineering-hub vault export-index --check    # CI: exit 1 if INDEX.md is stale
+engineering-hub vault export-index --out -    # stdout
+```
+
+The same API is available in Python as `engineering_hub.vault.access.VaultAccess`.
+
+### 12. Model Profiles: DeepSeek on Ollama Cloud, Qwen Locally
 
 `llm_profiles` names extra models next to the global `llm_provider`, so one job can run on a bigger model without moving everything. DeepSeek V4.1 Flash is too large for a laptop, but Ollama Cloud serves it through the local Ollama you already run:
 
@@ -2177,7 +2204,7 @@ mlx_lm.server --model mlx-community/Qwen3-30B-A3B-Instruct-2507-4bit \
 
 Use a **tool-capable** instruct checkpoint; in-process MLX (`mlx_server.enabled: false`) cannot drive Blender tools. Claude remains available via `--backend claude` / `auto`.
 
-With a tool-capable Ollama model profile (see [Model Profiles](#11-model-profiles-deepseek-on-ollama-cloud-qwen-locally)), Blender tools also work without Claude:
+With a tool-capable Ollama model profile (see [Model Profiles](#12-model-profiles-deepseek-on-ollama-cloud-qwen-locally)), Blender tools also work without Claude:
 
 ```text
 /agent blender --backend deepseek-cloud list mesh objects and add a 1m cube at the origin
