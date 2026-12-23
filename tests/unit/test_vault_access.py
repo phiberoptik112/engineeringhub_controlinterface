@@ -198,7 +198,7 @@ def test_context_pack_falls_back_to_search(access):
 
 
 def test_context_pack_no_match(access):
-    assert "No vault notes match" in access.context_pack("zzzz-nothing")
+    assert "No vault notes match" in access.context_pack("zzzz-qqqq")
 
 
 # ------------------------------------------------------------------ privacy
@@ -263,7 +263,8 @@ def test_mcp_tools_round_trip(access):
         async with Client(vault_mcp.mcp) as client:
             names = {t.name for t in await client.list_tools()}
             assert names == {
-                "search", "get", "neighbors", "timeline", "context", "unlinked_mentions",
+                "search", "passages", "get", "neighbors", "timeline", "context",
+                "unlinked_mentions",
             }
             hits = json.loads((await client.call_tool("search", {"query": "Acoustics Lab"})).data)
             assert hits[0]["id"] == ACOUSTICS_ID

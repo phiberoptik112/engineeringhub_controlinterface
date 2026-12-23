@@ -334,14 +334,17 @@ Briefs go to `outputs/librarian/librarian-<timestamp>.org` with a JSON sidecar, 
 
 | Tool | What it returns |
 |---|---|
-| `vault_context` | A markdown pack on a topic, sized to a character budget: the node, its recent journal sections newest first, and a line on each linked note. Falls back to search hits. Start here. |
-| `vault_search` | Nodes ranked by title/alias, tag and body matches, with snippets. Filters: `kind`, `since`, `tags`. |
+| `vault_context` | A markdown pack on a topic, sized to a character budget: the node, its recent journal sections newest first, passages elsewhere that name it, and a line on each linked note. For a query that isn't a node, the best-matching passages. Start here. |
+| `vault_search` | Nodes ranked by full-text search (BM25 with stemming) plus title, alias and tag matches, with snippets. Filters: `kind`, `since`, `tags`. |
+| `vault_passages` | The matching text itself: heading-sized passages with their node ID, section and line. Use it to answer from the notes. |
 | `vault_get` | One node by ID, path, title or alias (heading nodes too), with its text, links and backlinks. |
 | `vault_neighbors` | Outgoing links and backlinks. |
 | `vault_timeline` | Journal sections that link to or name a node, newest first. A `** Resonance` heading counts when "Resonance" is the node's title or alias. |
 | `vault_unlinked_mentions` | Places in a note that name another node without linking it. |
 
-Every result carries the node's org-roam ID and a ready-made `[[id:...][title]]` link. Notes covered by `llm_privacy` (private tags or folders) are always left out, because MCP callers are usually cloud models. Sections agents write (Morning Briefing, Topic Finder and the rest of the librarian's list) are skipped in timelines and context packs. The index refreshes itself when any `.org` file changes. The vault root is the parent of `org_journal_dir`; set `ENGINEERING_HUB_VAULT_ROOT` to override it.
+Every result carries the node's org-roam ID and a ready-made `[[id:...][title]]` link. Notes covered by `llm_privacy` (private tags or folders) are always left out, because MCP callers are usually cloud models. Sections agents write (Morning Briefing, Topic Finder and the rest of the librarian's list) are skipped in search, timelines and context packs. The index refreshes itself when any `.org` file changes. The vault root is the parent of `org_journal_dir`; set `ENGINEERING_HUB_VAULT_ROOT` to override it.
+
+Search runs on `vault.db`, a SQLite cache in `<workspace>/.journaler/vault.db` (`ENGINEERING_HUB_VAULT_DB` overrides it). It holds every file, node, alias, link and passage, with an FTS5 index over the passages. Only files whose mtime or size changed are re-read, so keeping it fresh costs milliseconds; a full build of about 500 notes takes around 0.1 s. The `.org` files remain the source of truth: deleting `vault.db` is safe, and it is rebuilt on the next call. Inspect it with `sqlite3`.
 
 Claude Code: `claude mcp add engineering-brain -- /path/to/.venv/bin/engineering-hub mcp-server`.
 
@@ -353,7 +356,16 @@ engineering-hub vault export-index --check    # CI: exit 1 if INDEX.md is stale
 engineering-hub vault export-index --out -    # stdout
 ```
 
-The same API is available in Python as `engineering_hub.vault.access.VaultAccess`.
+From a shell (same ranking and privacy rules as the MCP tools):
+
+```bash
+engineering-hub vault search "thiele small"              # ranked nodes with snippets
+engineering-hub vault search "roll-off" --passages --json  # passage text, for scripts
+engineering-hub vault db                                 # sync vault.db and show its counts
+engineering-hub vault db --rebuild                       # drop and rebuild it
+```
+
+The same API is available in Python as `engineering_hub.vault.access.VaultAccess` (pass `db_path=` to use the on-disk cache; without it the cache lives in memory).
 
 ### 12. Model Profiles: DeepSeek on Ollama Cloud, Qwen Locally
 

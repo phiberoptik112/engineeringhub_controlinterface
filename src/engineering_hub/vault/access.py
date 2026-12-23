@@ -13,12 +13,19 @@ answers the questions agents ask of a knowledge base:
 Every result carries node IDs so callers can cite and link back with
 ``[[id:...][title]]``.
 
-The index is rebuilt automatically when any ``.org`` file changes (checked at
-most every ``refresh_interval`` seconds).  When *privacy* rules are given,
-private notes are dropped before anything is returned, which is what the MCP
-layer does because its callers are cloud models.
+The in-memory graph is rebuilt automatically when any ``.org`` file changes
+(checked at most every ``refresh_interval`` seconds), and the
+:class:`~engineering_hub.vault.store.VaultStore` (``vault.db``: chunks with an
+FTS5 index) is synced incrementally at the same moment.  Search and the
+passage sections of context packs come from the store.  Without a *db_path*
+the store lives in memory and is built on first use.
 
-Never edits notes.  Pure standard library apart from the package's own index.
+When *privacy* rules are given, private notes are dropped before anything is
+returned, which is what the MCP layer does because its callers are cloud models.
+``include_private=True`` keeps them visible to this caller while still flagging
+them in ``vault.db``.
+
+Never edits notes.  Pure standard library apart from the package's own modules.
 """
 
 from __future__ import annotations
@@ -39,6 +46,7 @@ from engineering_hub.vault.index import (
     VaultIndex,
 )
 from engineering_hub.vault.librarian import AGENT_HEADINGS, _fold
+from engineering_hub.vault.store import ChunkHit, SyncStats, VaultStore, fts_terms
 
 _WORD_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_+./-]*")
 _LINK_RE = re.compile(r"\[\[([^\[\]]+)\](?:\[([^\[\]]*)\])?\]")
@@ -190,6 +198,8 @@ class VaultAccess:
         exclude_dirs: frozenset[str] | set[str] = DEFAULT_EXCLUDE_DIRS,
         refresh_interval: float = 5.0,
         skip_sections: frozenset[str] | set[str] = AGENT_SECTIONS,
+        db_path: Path | str | None = None,
+        include_private: bool = False,
     ) -> None:
         self.root = Path(root).expanduser().resolve()
         self.privacy = privacy
@@ -201,6 +211,11 @@ class VaultAccess:
         self._stamp: tuple[int, float] | None = None
         self._checked_at = 0.0
         self.private_count = 0
+        # Privacy rules always set the private flags in vault.db (it may be shared
+        # with other callers); include_private only decides what *this* caller sees.
+        self.include_private = include_private
+        self.store = VaultStore(db_path)
+        self.last_sync: SyncStats | None = None
 
     # ------------------------------------------------------------ indexing
 
@@ -229,14 +244,35 @@ class VaultAccess:
             stamp = self._fingerprint()
             self._checked_at = now
             if self._index is None or stamp != self._stamp:
-                full = VaultIndex.build(self.root, exclude_dirs=self.exclude_dirs)
-                if self.privacy is not None:
-                    kept = {p: n for p, n in full.notes.items() if not self.privacy.is_private(n)}
-                    self.private_count = len(full.notes) - len(kept)
-                    full = VaultIndex(full.root, kept) if self.private_count else full
-                self._index = full
+                self._rebuild()
                 self._stamp = stamp
             return self._index
+
+    def _rebuild(self, *, full_rebuild: bool = False) -> None:
+        full = VaultIndex.build(self.root, exclude_dirs=self.exclude_dirs)
+        private: set[str] = set()
+        if self.privacy is not None:
+            private = {p for p, n in full.notes.items() if self.privacy.is_private(n)}
+        self.private_count = len(private)
+        self.last_sync = self.store.sync(
+            full, private=private, skip_sections=self.skip_sections, rebuild=full_rebuild
+        )
+        if private and not self.include_private:
+            full = VaultIndex(full.root, {p: n for p, n in full.notes.items() if p not in private})
+        self._index = full
+
+    @property
+    def _sees_private(self) -> bool:
+        return self.privacy is None or self.include_private
+
+    def sync(self, *, rebuild: bool = False) -> SyncStats:
+        """Re-read the vault now and sync ``vault.db`` (fully, with *rebuild*)."""
+        with self._lock:
+            self._rebuild(full_rebuild=rebuild)
+            self._stamp = self._fingerprint()
+            self._checked_at = time.monotonic()
+            assert self.last_sync is not None
+            return self.last_sync
 
     # ------------------------------------------------------------- refs
 
@@ -339,78 +375,130 @@ class VaultAccess:
         tags: list[str] | None = None,
         limit: int = 10,
     ) -> list[SearchHit]:
-        """Rank nodes by title/alias match, tag match, then body term hits.
+        """Rank nodes for *query*: BM25 over chunks, plus title/alias/tag boosts.
 
-        A keyword scorer, not semantic search: good for names, acronyms and
-        exact phrases.  Heading nodes are returned when the match is inside
-        a heading that has its own ID.
+        Full-text (FTS5, porter stemming), not semantic: good for names,
+        acronyms and words you actually wrote.  A node's score is its best
+        chunk's, so a long note doesn't win just by being long.  Heading nodes
+        are returned when the best chunk sits under a heading with its own ID.
+        *since* keeps journal days on or after that date only.
         """
         q = query.strip()
         if not q:
             return []
+        idx = self.index
         q_lower = q.lower()
-        terms = _tokens(q) or [q_lower]
+        terms = fts_terms(q)
         want_tags = {t.lower() for t in tags or []}
-        hits: list[SearchHit] = []
+        word_res = [
+            re.compile(r"(?<![^\W_])" + re.escape(t) + r"(?:s|es)?(?![^\W_])") for t in terms
+        ]
+        candidates = self.store.search(
+            q,
+            kind=kind,
+            since=since,
+            include_private=self._sees_private,
+            limit=max(200, limit * 20),
+        )
 
-        for note in self.index.notes.values():
-            if kind and note.kind != kind:
+        best: dict[tuple[str, str | None], tuple[float, ChunkHit, int]] = {}
+        for c in candidates:
+            note = idx.notes.get(c.path)
+            if note is None:
                 continue
-            jd = note.journal_date
-            if since and (jd is None or jd < since):
+            if want_tags and not want_tags <= {t.lower() for t in note.tags}:
                 continue
-            note_tags = {t.lower() for t in note.tags}
-            if want_tags and not want_tags <= note_tags:
-                continue
-
-            names = [n.lower() for n in [note.display_title, *note.aliases]]
-            score = 0.0
-            if q_lower in names:
-                score += 20
-            elif any(q_lower in n for n in names):
-                score += 8
-            score += 3 * sum(1 for t in terms if t in note_tags)
-
-            best_line, best_line_score = None, 0
-            body_hits = 0
-            phrase_hit = False
-            for i, line in enumerate(note.lines):
-                if not _is_content(line):
-                    continue
-                low = _plain(line).lower()
-                ls = sum(1 for t in terms if t in low)
-                if len(terms) > 1 and q_lower in low:
-                    ls += len(terms)
-                    phrase_hit = True
-                if ls:
-                    body_hits += ls
-                    if ls > best_line_score:
-                        best_line, best_line_score = i, ls
-            if body_hits:
-                coverage = len({t for t in terms if t in note.text.lower()}) / len(terms)
-                score += min(body_hits, 12) * 0.5 + 6 * coverage + (4 if phrase_hit else 0)
-            if score <= 0:
-                continue
-            # Light recency boost for journals so recent context wins ties.
-            if jd is not None:
-                age = (date.today() - jd).days
-                score += max(0.0, 2.0 - age / 90)
-
-            heading = None
-            if best_line is not None:
-                owner, _, _ = _section_bounds(note, best_line)
-                if owner is not None and owner.node_id:
-                    heading = owner
-                snippet = _clip(_plain(note.lines[best_line]), 240)
+            hid = c.node_id if c.node_id and c.node_id != note.node_id else None
+            key = (c.path, hid)
+            prev = best.get(key)
+            if prev is None:
+                best[key] = (c.score, c, 1)
             else:
-                first = next(
-                    (ln for ln in note.lines if _is_content(ln) and not ln.startswith("*")), ""
-                )
-                snippet = _clip(_plain(first), 240)
-            hits.append(SearchHit(self.ref(note, heading), score, snippet, best_line))
+                best[key] = (prev[0], prev[1], prev[2] + 1)
+
+        hits: list[SearchHit] = []
+        for (path, hid), (score, chunk, n_chunks) in best.items():
+            note = idx.notes[path]
+            heading = (
+                next((h for h in note.headings if h.node_id == hid), None) if hid else None
+            )
+            names = [n.lower() for n in [note.display_title, *note.aliases]]
+            if heading is not None:
+                names.append(heading.title.lower())
+            if q_lower in names:
+                score += 15
+            elif any(q_lower in n for n in names):
+                score += 5
+            note_tags = {t.lower() for t in note.tags}
+            score += 2 * sum(1 for t in terms if t in note_tags)
+            score += 0.5 * min(n_chunks - 1, 4)  # more matching sections, a little higher
+            text_lower = (chunk.heading + "\n" + chunk.text).lower()
+            # Stemming matches "resonator" to "Resonance" and "excel" to
+            # "Excellence": the words as typed (or their plurals) rank higher,
+            # and a section containing every word higher still.
+            exact = sum(1 for rx in word_res if rx.search(text_lower))
+            score += 2.0 * exact
+            if len(terms) > 1 and exact == len(terms):
+                score += 3
+            if len(terms) > 1 and q_lower in text_lower:
+                score += 3
+            jd = note.journal_date
+            if jd is not None:
+                # Recent journals win ties: up to +15%, fading out over six months.
+                score *= 1 + 0.15 * max(0.0, 1 - (date.today() - jd).days / 180)
+            snippet, line = self._best_line(chunk, terms, q_lower)
+            hits.append(SearchHit(self.ref(note, heading), score, snippet, line))
 
         hits.sort(key=lambda h: (-h.score, h.node.path))
         return hits[:limit]
+
+    @staticmethod
+    def _best_line(chunk: ChunkHit, terms: list[str], q_lower: str) -> tuple[str, int | None]:
+        lines = chunk.text.split("\n") if chunk.text else []
+        if not lines:
+            return "", None
+        def hits(t: str) -> int:
+            low = t.lower()
+            return sum(1 for w in terms if w in low) + (len(terms) if q_lower in low else 0)
+        k = max(range(len(lines)), key=lambda i: (hits(lines[i]), -i))
+        line = chunk.lines[k] if k < len(chunk.lines) else chunk.line
+        return _clip(lines[k], 240), line
+
+    def passages(
+        self,
+        query: str,
+        *,
+        limit: int = 8,
+        per_note: int = 2,
+        kind: str | None = None,
+        since: date | None = None,
+        exclude_paths: list[str] | set[str] = (),
+    ) -> list[tuple[NodeRef, ChunkHit]]:
+        """The best-matching chunks themselves (not nodes), at most *per_note* each."""
+        if not query.strip():
+            return []
+        idx = self.index
+        out: list[tuple[NodeRef, ChunkHit]] = []
+        per: dict[str, int] = {}
+        for c in self.store.search(
+            query,
+            kind=kind,
+            since=since,
+            include_private=self._sees_private,
+            exclude_paths=exclude_paths,
+            limit=limit * 10,
+        ):
+            note = idx.notes.get(c.path)
+            if note is None or not c.text.strip() or per.get(c.path, 0) >= per_note:
+                continue
+            per[c.path] = per.get(c.path, 0) + 1
+            heading = None
+            if c.node_id and c.node_id != note.node_id:
+                heading = next((h for h in note.headings if h.node_id == c.node_id), None)
+            out.append((self.ref(note, heading), c))
+            if len(out) >= limit:
+                break
+        return out
 
     # ----------------------------------------------------------- timeline
 
@@ -514,9 +602,11 @@ class VaultAccess:
         """A bounded markdown bundle about a node or, failing that, a query.
 
         Order of inclusion: the node itself (clipped to a third of the budget),
-        recent journal sections about it, then a short summary of each linked
-        note and backlink.  When *ref_or_query* is not a node, the top search
-        hits are packed instead.  Every block names its source ID.
+        recent journal sections about it, passages elsewhere in the vault that
+        name it (its title or an alias, found with full-text search), then a short
+        summary of each linked note and backlink.  When *ref_or_query* is not a
+        node, the best-matching passages are packed instead.  Every block names
+        its source ID.
         """
         parts: list[str] = []
         remaining = budget_chars
@@ -529,17 +619,28 @@ class VaultAccess:
             remaining -= len(block) + 2
             return True
 
+        def passage_block(node: NodeRef, c: ChunkHit, level: str = "###") -> str:
+            label = node.title
+            if c.heading and node.title not in c.heading.split(" › "):
+                label = f"{node.title} › {c.heading}"
+            elif c.heading:
+                label = c.heading
+            day = f"{c.jday} · " if c.jday else ""
+            # Quoted, so Markdown headings inside notes can't break the pack's outline.
+            quoted = "\n".join("> " + ln for ln in _clip(c.text, 900).splitlines())
+            return f"{level} {day}{label}\n{node.link} · `{node.path}`\n\n{quoted}"
+
         found = self.resolve(ref_or_query)
         if not found:
-            hits = self.search(ref_or_query, limit=8)
-            if not hits:
+            found_passages = self.passages(ref_or_query, limit=10, since=since)
+            if not found_passages:
                 return f"No vault notes match {ref_or_query!r}."
             add(
                 f"# Vault context: {ref_or_query}\n\n"
-                "No single node matched; top search hits follow."
+                "No single node matched; the best-matching passages follow."
             )
-            for h in hits:
-                if not add(f"## {h.node.title}\n{h.node.link} · `{h.node.path}`\n\n> {h.snippet}"):
+            for node, c in found_passages:
+                if not add(passage_block(node, c, "##")):
                     break
             return "\n\n".join(parts)
 
@@ -562,6 +663,20 @@ class VaultAccess:
                 where = f" › {e.heading}" if e.heading else ""
                 if not add(f"### {e.date}{where} ({tag})\n{e.journal.link}\n\n{e.excerpt}"):
                     break
+
+        if heading is None:
+            names = " ".join(dict.fromkeys([note.display_title, *note.aliases]))
+            shown = {note.path, *(e.journal.path for e in tl)}
+            pattern = self._name_pattern(note)
+            related = [
+                (n, c)
+                for n, c in self.passages(names, limit=40, per_note=1, exclude_paths=shown)
+                if pattern is not None and pattern.search(c.heading + "\n" + c.text)
+            ][:6]
+            if related and add("## Mentioned elsewhere"):
+                for node, c in related:
+                    if not add(passage_block(node, c)):
+                        break
 
         nb = self.neighbors(ref_or_query)
         if nb:

@@ -4465,8 +4465,13 @@ def cmd_vault(args: argparse.Namespace) -> int:
     """Vault health report and on-demand LLM note review (read-only on notes)."""
     from engineering_hub.vault.commands import run_health, run_note_review
 
-    settings = _apply_cli_overrides(load_settings(args.config), args)
     sub = getattr(args, "vault_command", None)
+    if sub == "search" and getattr(args, "json", False):
+        # Keep stdout pure JSON: swallow the "Loading config from" line.
+        with console.capture():
+            settings = _apply_cli_overrides(load_settings(args.config), args)
+    else:
+        settings = _apply_cli_overrides(load_settings(args.config), args)
     roam_dir = (
         Path(args.roam_dir).expanduser()
         if getattr(args, "roam_dir", None)
@@ -4531,9 +4536,15 @@ def cmd_vault(args: argparse.Namespace) -> int:
     if sub == "export-index":
         return _cmd_vault_export_index(args, roam_dir, _out)
 
+    if sub == "db":
+        return _cmd_vault_db(args, settings, roam_dir, _out)
+
+    if sub == "search":
+        return _cmd_vault_search(args, settings, roam_dir, _out)
+
     console.print(
         "[yellow]Usage:[/yellow] engineering-hub vault "
-        "{health|review|postmortem|links|librarian|eval|usage|export-index}"
+        "{health|review|postmortem|links|librarian|eval|usage|export-index|db|search}"
     )
     return 1
 
@@ -4637,6 +4648,63 @@ def cmd_route(args: argparse.Namespace) -> int:
     for line in decision.explain():
         console.print(escape(line), highlight=False)
     return 0
+
+
+def _vault_access_for_cli(args: argparse.Namespace, settings, roam_dir: Path, *, private: bool):
+    """A VaultAccess on the shared vault.db; private notes hidden unless *private*.
+
+    The privacy rules are always passed, so the flags in the shared vault.db stay
+    right whichever caller synced it last."""
+    from engineering_hub.llm.profiles import PrivacyRules
+    from engineering_hub.mcp.vault import vault_db_path
+    from engineering_hub.vault.access import VaultAccess
+
+    db = Path(args.db).expanduser() if getattr(args, "db", None) else vault_db_path(settings)
+    privacy = PrivacyRules(
+        tags=list(settings.llm_private_tags or []),
+        dirs=list(settings.llm_private_dirs or []),
+    )
+    return VaultAccess(roam_dir, privacy=privacy, db_path=db, include_private=private)
+
+
+def _cmd_vault_db(args: argparse.Namespace, settings, roam_dir: Path, _out) -> int:
+    """``vault db``: sync (or --rebuild) vault.db and print its counts."""
+    access = _vault_access_for_cli(args, settings, roam_dir, private=False)
+    _out(access.sync(rebuild=args.rebuild).summary())
+    for key, value in access.store.stats().items():
+        _out(f"  {key}: {value}")
+    return 0
+
+
+def _cmd_vault_search(args: argparse.Namespace, settings, roam_dir: Path, _out) -> int:
+    """``vault search``: ranked nodes (or passages) for a query."""
+    import json as _json
+    from datetime import date as _date
+
+    access = _vault_access_for_cli(args, settings, roam_dir, private=args.private)
+    since = _date.fromisoformat(args.since) if args.since else None
+    if args.passages:
+        found = access.passages(args.query, limit=args.limit, kind=args.kind, since=since)
+        rows = [
+            {**node.to_dict(), "section": c.heading, "line": c.line + 1, "text": c.text}
+            for node, c in found
+        ]
+        if args.json:
+            print(_json.dumps(rows, indent=2, ensure_ascii=False))
+            return 0
+        for r in rows:
+            where = f" › {r['section']}" if r["section"] else ""
+            _out(f"{r['path']}:{r['line']}{where}\n  {r['link']}\n  " +
+                 r["text"][:400].replace("\n", "\n  ") + "\n")
+        return 0 if rows else 1
+    hits = access.search(args.query, kind=args.kind, since=since, limit=args.limit)
+    if args.json:
+        print(_json.dumps([h.to_dict() for h in hits], indent=2, ensure_ascii=False))
+        return 0
+    for h in hits:
+        line = f":{h.line + 1}" if h.line is not None else ""
+        _out(f"{h.score:6.1f}  {h.node.path}{line}  {h.node.link}\n        {h.snippet}")
+    return 0 if hits else 1
 
 
 def _cmd_vault_export_index(args: argparse.Namespace, roam_dir: Path, _out) -> int:
@@ -5859,6 +5927,44 @@ def main() -> int:
         "--check",
         action="store_true",
         help="Write nothing; exit 1 if the existing file is out of date (for CI)",
+    )
+
+    vault_db = vault_sub.add_parser(
+        "db",
+        help="Sync the vault.db search cache (incremental) and show what it holds",
+    )
+    vault_db.add_argument(
+        "--roam-dir", default=None, help="Org-roam root (default: parent of org_journal_dir)"
+    )
+    vault_db.add_argument(
+        "--db", default=None, help="Cache file (default: <workspace>/.journaler/vault.db)"
+    )
+    vault_db.add_argument(
+        "--rebuild", action="store_true", help="Drop the cache and rebuild it from the notes"
+    )
+
+    vault_search = vault_sub.add_parser(
+        "search",
+        help="Full-text search of the vault (same ranking as the vault_search MCP tool)",
+    )
+    vault_search.add_argument("query", help="Words to search for")
+    vault_search.add_argument(
+        "--roam-dir", default=None, help="Org-roam root (default: parent of org_journal_dir)"
+    )
+    vault_search.add_argument(
+        "--db", default=None, help="Cache file (default: <workspace>/.journaler/vault.db)"
+    )
+    vault_search.add_argument("--kind", default=None, help="journal | project | reference | ...")
+    vault_search.add_argument("--since", default=None, help="Journals on or after YYYY-MM-DD")
+    vault_search.add_argument("--limit", type=int, default=10)
+    vault_search.add_argument(
+        "--passages", action="store_true", help="Print matching passages instead of nodes"
+    )
+    vault_search.add_argument("--json", action="store_true", help="JSON output")
+    vault_search.add_argument(
+        "--private",
+        action="store_true",
+        help="Include notes covered by llm_privacy (left out by default, as for MCP)",
     )
 
     # route command (dry run of the cloud hand-off rules)
