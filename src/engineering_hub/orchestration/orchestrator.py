@@ -522,8 +522,13 @@ class Orchestrator:
         Reads daily .org files from the context lookback window and captures
         any section content that hasn't been stored yet (based on the
         latest journal_entry timestamp in memory).
+
+        Legacy: off unless ``memory.capture_journal: true``. Journals are read
+        from the org files through vault.db (search_vault, vault_ MCP tools).
         """
         if self.memory_service is None:
+            return
+        if not getattr(self.settings, "memory_capture_journal", False):
             return
         if not self.settings.use_org_mode:
             return

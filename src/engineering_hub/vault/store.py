@@ -14,6 +14,9 @@ Tables:
   for search and, later, embeddings
 - ``chunks_fts`` an FTS5 index over chunk names (note title + aliases),
   heading path and text, ranked with BM25
+- ``vectors`` one embedding per distinct chunk text and model, keyed by a hash
+  of the text, so unchanged passages are never embedded twice; this table
+  survives schema rebuilds (see :meth:`VaultStore.embed_pending`)
 
 :meth:`VaultStore.sync` re-chunks only files whose mtime or size changed, so
 keeping the cache fresh costs a few milliseconds.  Journal sections written by
@@ -30,23 +33,29 @@ Standard library only.  Inspect it with ``sqlite3 vault.db``.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
 import sqlite3
 import threading
 import time
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from datetime import date
 from pathlib import Path
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from engineering_hub.vault.embed import VaultEmbedder
 
 from engineering_hub.vault.index import OrgNote, VaultIndex
 from engineering_hub.vault.librarian import AGENT_HEADINGS, _fold, note_day
 
 # Bump when the schema or the chunking rules change: the cache is rebuilt.
-SCHEMA_VERSION = "1"
+SCHEMA_VERSION = "2"
 CHUNK_WORDS = 220
+EMBED_CHARS = 2000  # text sent to the embedder per chunk (title and heading included)
 
 _LINK_RE = re.compile(r"\[\[([^\[\]]+)\](?:\[([^\[\]]*)\])?\]")
 _DRAWER_LINE_RE = re.compile(r"^\s*:[A-Za-z_][\w-]*:")
@@ -81,15 +90,23 @@ CREATE INDEX links_src ON links(src);
 CREATE INDEX links_resolved ON links(resolved);
 CREATE TABLE chunks (
     id INTEGER PRIMARY KEY, path TEXT, node_id TEXT, heading TEXT,
-    line INTEGER, lines TEXT, kind TEXT, jday TEXT, text TEXT
+    line INTEGER, lines TEXT, kind TEXT, jday TEXT, text TEXT, ehash TEXT
 );
 CREATE INDEX chunks_path ON chunks(path);
+CREATE INDEX chunks_ehash ON chunks(ehash);
 CREATE VIRTUAL TABLE chunks_fts USING fts5(
     names, heading, text, tokenize = 'porter unicode61 remove_diacritics 2'
 );
 """
 
 _TABLES = ("meta", "files", "nodes", "aliases", "links", "chunks", "chunks_fts")
+
+# Kept across rebuilds: embeddings are slow to make and depend only on the text.
+_VECTORS_SCHEMA = """
+CREATE TABLE IF NOT EXISTS vectors (
+    hash TEXT, model TEXT, dim INTEGER, vec BLOB, PRIMARY KEY (hash, model)
+);
+"""
 
 
 # --------------------------------------------------------------------- models
@@ -217,6 +234,16 @@ def chunk_note(
     return out
 
 
+def embed_text(title: str, heading: str, text: str) -> str:
+    """What gets embedded for a chunk: where it sits, then what it says."""
+    head = " › ".join(p for p in (title, heading) if p)
+    return (head + "\n" + text).strip()[:EMBED_CHARS]
+
+
+def text_hash(text: str) -> str:
+    return hashlib.sha1(text.encode("utf-8")).hexdigest()
+
+
 def fts_terms(query: str) -> list[str]:
     """Distinct lower-case query words the FTS tokenizer would also produce."""
     seen: list[str] = []
@@ -253,6 +280,10 @@ class VaultStore:
         if self.path is not None:
             self.conn.execute("PRAGMA journal_mode=WAL")
         self.conn.execute("PRAGMA synchronous=NORMAL")
+        self.conn.executescript(_VECTORS_SCHEMA)
+        # Bumped whenever chunks or vectors change; invalidates the vector matrix.
+        self._generation = 0
+        self._matrix: dict[str, tuple[tuple[Any, ...], Any, Any]] = {}
 
     def close(self) -> None:
         self.conn.close()
@@ -365,6 +396,12 @@ class VaultStore:
                     "INSERT OR REPLACE INTO meta VALUES ('synced_at', ?)",
                     (time.strftime("%Y-%m-%dT%H:%M:%S"),),
                 )
+                # Embeddings of text that no chunk has any more.
+                self.conn.execute(
+                    "DELETE FROM vectors WHERE hash NOT IN "
+                    "(SELECT ehash FROM chunks WHERE ehash IS NOT NULL)"
+                )
+                self._generation += 1
 
         stats.chunks = self.conn.execute("SELECT COUNT(*) FROM chunks").fetchone()[0]
         stats.seconds = time.perf_counter() - t0
@@ -414,12 +451,13 @@ class VaultStore:
             # Keep every note findable by name even when it has no body text.
             chunks = [Chunk(note.path, note.node_id, "", 0, [], "")]
         for c in chunks:
+            ehash = text_hash(embed_text(note.display_title, c.heading, c.text))
             cur = self.conn.execute(
-                "INSERT INTO chunks (path, node_id, heading, line, lines, kind, jday, text) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                "INSERT INTO chunks (path, node_id, heading, line, lines, kind, jday, text, "
+                "ehash) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (
                     c.path, c.node_id, c.heading, c.line, json.dumps(c.lines), note.kind,
-                    jd.isoformat() if jd else None, c.text,
+                    jd.isoformat() if jd else None, c.text, ehash,
                 ),
             )
             self.conn.execute(
@@ -485,6 +523,172 @@ class VaultStore:
             for r in rows
         ]
 
+    # ------------------------------------------------------- embeddings
+
+    def pending_embeddings(self, model: str, limit: int | None = None) -> list[tuple[str, str]]:
+        """(hash, text) of distinct chunk texts with no vector for *model* yet."""
+        sql = (
+            "SELECT c.ehash, f.title, c.heading, c.text FROM chunks c "
+            "JOIN files f ON f.path = c.path "
+            "LEFT JOIN vectors v ON v.hash = c.ehash AND v.model = ? "
+            "WHERE v.hash IS NULL AND c.ehash IS NOT NULL GROUP BY c.ehash "
+            "ORDER BY MAX(COALESCE(c.jday, '')) DESC"
+        )
+        params: list[object] = [model]
+        if limit:
+            sql += " LIMIT ?"
+            params.append(limit)
+        try:
+            with self._lock:
+                rows = self.conn.execute(sql, params).fetchall()
+        except sqlite3.OperationalError as exc:
+            if "no such table" in str(exc):
+                return []
+            raise
+        return [(r[0], embed_text(r[1] or "", r[2] or "", r[3] or "")) for r in rows]
+
+    def embed_pending(
+        self,
+        embedder: VaultEmbedder,
+        *,
+        batch_size: int = 32,
+        limit: int | None = None,
+        progress: Callable[[int, int], None] | None = None,
+        should_stop: Callable[[], bool] | None = None,
+    ) -> int:
+        """Embed chunks that have no vector for ``embedder.model``; returns how many.
+
+        Newest journal days go first, so a partial run still covers recent work.
+        The database lock is held only while reading and writing, never while
+        the embedder runs, so searches keep working during a long run.
+        """
+        import numpy as np
+
+        pending = self.pending_embeddings(embedder.model, limit)
+        done = 0
+        for start in range(0, len(pending), batch_size):
+            if should_stop is not None and should_stop():
+                break
+            batch = pending[start : start + batch_size]
+            vecs = embedder.embed_documents([t for _, t in batch])
+            rows = []
+            for (h, _), v in zip(batch, vecs, strict=True):
+                arr = np.asarray(v, dtype=np.float32)
+                norm = float(np.linalg.norm(arr))
+                if norm > 0:
+                    arr = arr / norm
+                rows.append((h, embedder.model, int(arr.shape[0]), arr.tobytes()))
+            with self._lock, self.conn:
+                self.conn.executemany("INSERT OR REPLACE INTO vectors VALUES (?, ?, ?, ?)", rows)
+                self._generation += 1
+            done += len(rows)
+            if progress is not None:
+                progress(done, len(pending))
+        return done
+
+    def _vector_matrix(self, model: str) -> tuple[Any, Any]:
+        """(chunk ids, unit vectors) for every chunk with a vector for *model*."""
+        import numpy as np
+
+        # Another process (the CLI, a second server) may have written vault.db,
+        # so the cache key includes the tables' state, not just our own counter.
+        state = (self._generation, *self.conn.execute(
+            "SELECT (SELECT COUNT(*) FROM vectors WHERE model = ?), "
+            "(SELECT MAX(rowid) FROM vectors), (SELECT COUNT(*) FROM chunks), "
+            "(SELECT MAX(id) FROM chunks)",
+            (model,),
+        ).fetchone())
+        cached = self._matrix.get(model)
+        if cached is not None and cached[0] == state:
+            return cached[1], cached[2]
+        rows = self.conn.execute(
+            "SELECT c.id, v.dim, v.vec FROM chunks c JOIN vectors v "
+            "ON v.hash = c.ehash AND v.model = ?",
+            (model,),
+        ).fetchall()
+        dims = {r[1] for r in rows}
+        if not rows or len(dims) != 1:
+            ids, mat = np.zeros(0, dtype=np.int64), np.zeros((0, 1), dtype=np.float32)
+        else:
+            ids = np.fromiter((r[0] for r in rows), dtype=np.int64, count=len(rows))
+            mat = np.frombuffer(b"".join(r[2] for r in rows), dtype=np.float32).reshape(
+                len(rows), dims.pop()
+            )
+        self._matrix[model] = (state, ids, mat)
+        return ids, mat
+
+    def vector_search(
+        self,
+        query_vec: list[float],
+        model: str,
+        *,
+        kind: str | None = None,
+        since: date | None = None,
+        include_private: bool = False,
+        exclude_paths: Iterable[str] = (),
+        limit: int = 50,
+    ) -> list[ChunkHit]:
+        """Chunks nearest to *query_vec* (cosine), same filters as :meth:`search`."""
+        import numpy as np
+
+        with self._lock:
+            try:
+                ids, mat = self._vector_matrix(model)
+            except sqlite3.OperationalError as exc:
+                if "no such table" in str(exc):
+                    return []
+                raise
+            if len(ids) == 0:
+                return []
+            q = np.asarray(query_vec, dtype=np.float32)
+            if q.shape[0] != mat.shape[1]:
+                return []
+            norm = float(np.linalg.norm(q))
+            scores = mat @ (q / norm if norm > 0 else q)
+            take = min(len(ids), max(limit * 8, 200))
+            top = np.argpartition(-scores, take - 1)[:take]
+            by_id = {int(ids[i]): float(scores[i]) for i in top}
+
+            sql = [
+                "SELECT c.* FROM chunks c JOIN files f ON f.path = c.path",
+                f"WHERE c.id IN ({','.join('?' * len(by_id))})",
+            ]
+            params: list[object] = list(by_id)
+            if not include_private:
+                sql.append("AND f.private = 0")
+            if kind:
+                sql.append("AND c.kind = ?")
+                params.append(kind)
+            if since:
+                sql.append("AND c.jday >= ?")
+                params.append(since.isoformat())
+            excluded = list(exclude_paths)
+            if excluded:
+                sql.append(f"AND c.path NOT IN ({','.join('?' * len(excluded))})")
+                params.extend(excluded)
+            rows = self.conn.execute("\n".join(sql), params).fetchall()
+        hits = [
+            ChunkHit(
+                id=r["id"], path=r["path"], node_id=r["node_id"], heading=r["heading"],
+                line=r["line"], lines=json.loads(r["lines"] or "[]"), kind=r["kind"],
+                jday=r["jday"], text=r["text"], score=by_id[r["id"]],
+            )
+            for r in rows
+        ]
+        hits.sort(key=lambda h: -h.score)
+        return hits[:limit]
+
+    def embedded_count(self, model: str) -> int:
+        with self._lock:
+            try:
+                return self.conn.execute(
+                    "SELECT COUNT(*) FROM chunks c JOIN vectors v "
+                    "ON v.hash = c.ehash AND v.model = ?",
+                    (model,),
+                ).fetchone()[0]
+            except sqlite3.OperationalError:
+                return 0
+
     # ----------------------------------------------------------- stats
 
     def stats(self) -> dict[str, object]:
@@ -510,5 +714,9 @@ class VaultStore:
             "nodes": count("SELECT COUNT(*) FROM nodes"),
             "links": count("SELECT COUNT(*) FROM links"),
             "chunks": count("SELECT COUNT(*) FROM chunks"),
+            "vectors": count("SELECT COUNT(*) FROM vectors"),
+            "vector_models": ", ".join(
+                r[0] for r in q("SELECT DISTINCT model FROM vectors").fetchall()
+            ) or None,
             "bytes": self.path.stat().st_size if self.path and self.path.exists() else None,
         }

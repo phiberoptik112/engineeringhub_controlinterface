@@ -150,7 +150,8 @@ SEARCH_MEMORY_TOOL = {
     "description": (
         "Semantic search over Engineering Hub working memory — prior agent outputs, "
         "captured notes, and loaded documents. Use to find prior research on this topic, "
-        "previous project decisions, or earlier drafts."
+        "previous project decisions, or earlier drafts. For the engineer's own journal "
+        "and project notes, use search_vault."
     ),
     "input_schema": {
         "type": "object",
@@ -186,6 +187,65 @@ def handle_search_memory(args: dict[str, Any], ctx: ToolContext) -> str:
         return "No memory results found for that query."
     formatted: str = ctx.memory_service.format_for_context(results)
     return formatted
+
+
+# ---------------------------------------------------------------------------
+# search_vault (org-roam journals and notes)
+# ---------------------------------------------------------------------------
+
+SEARCH_VAULT_TOOL = {
+    "name": "search_vault",
+    "description": (
+        "Search the engineer's org-roam vault: daily journals, project notes and "
+        "references. Hybrid full-text and semantic search; returns the matching "
+        "passages with their note, section, date and org-roam ID. Use for what the "
+        "engineer wrote about a project, decision or problem, and when it happened. "
+        "Private notes are never returned."
+    ),
+    "input_schema": {
+        "type": "object",
+        "properties": {
+            "query": {"type": "string", "description": "What to look for"},
+            "k": {"type": "integer", "description": "Max passages (default: 6)"},
+            "since": {
+                "type": "string",
+                "description": "Optional: only journal days on or after YYYY-MM-DD",
+            },
+        },
+        "required": ["query"],
+    },
+}
+
+
+def handle_search_vault(args: dict[str, Any], ctx: ToolContext) -> str:
+    """Hybrid search over the vault; passages formatted for an agent prompt."""
+    from datetime import date
+
+    from engineering_hub.mcp.vault import get_access
+
+    since = None
+    if args.get("since"):
+        try:
+            since = date.fromisoformat(str(args["since"]))
+        except ValueError:
+            return "since must be YYYY-MM-DD."
+    try:
+        found = get_access().passages(
+            str(args["query"]), limit=int(args.get("k") or 6), since=since
+        )
+    except Exception as exc:  # noqa: BLE001 - a tool error must not kill the task
+        logger.warning("search_vault failed: %s", exc)
+        return f"Vault search unavailable: {exc}"
+    if not found:
+        return "No vault passages found for that query."
+    blocks = []
+    for node, c in found:
+        where = f" › {c.heading}" if c.heading else ""
+        day = f"{c.jday} · " if c.jday else ""
+        # Quoted, so Markdown headings inside a note can't break the prompt's outline.
+        quoted = "\n".join("> " + ln for ln in c.text.splitlines())
+        blocks.append(f"### {day}{node.title}{where}\n{node.link} ({node.path})\n\n{quoted}")
+    return "\n\n".join(blocks)
 
 
 # ---------------------------------------------------------------------------
@@ -674,6 +734,10 @@ TOOL_REGISTRY: dict[str, ToolDefinition] = {
     "search_memory": ToolDefinition(
         schema=SEARCH_MEMORY_TOOL,
         handler=handle_search_memory,
+    ),
+    "search_vault": ToolDefinition(
+        schema=SEARCH_VAULT_TOOL,
+        handler=handle_search_vault,
     ),
     "ingest_files": ToolDefinition(
         schema=INGEST_FILES_TOOL,

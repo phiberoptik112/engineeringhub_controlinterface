@@ -84,7 +84,7 @@ mcp = FastMCP(
         "and get_stats for a database overview. Org-roam vault tools are mounted "
         "under the vault_ namespace: vault_context for background on a topic, "
         "vault_search / vault_get / vault_neighbors / vault_timeline to explore, "
-        "vault_passages for the text to answer from, "
+        "vault_passages for the text to answer from, vault_status for index health, "
         "vault_unlinked_mentions for link candidates (read-only, private notes "
         "excluded). Rental scout tools are mounted "
         "under the rental_ namespace (rental_run_scan, rental_get_top_matches, ...). "

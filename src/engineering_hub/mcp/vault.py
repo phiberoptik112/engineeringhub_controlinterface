@@ -16,6 +16,11 @@ The vault root is the parent of ``org_journal_dir`` (the same default the
 ``<workspace>/.journaler/vault.db`` (``ENGINEERING_HUB_VAULT_DB`` overrides it);
 deleting it is safe, it is rebuilt on the next call.
 
+Semantic search: passages are embedded locally with Ollama (``ollama.embed_model``,
+default ``nomic-embed-text``) on a background thread after each sync, and
+search becomes hybrid once they are.  ``ENGINEERING_HUB_VAULT_EMBED=0`` turns
+it off.  If Ollama isn't running, search stays full-text.
+
 Nothing here edits notes.
 """
 
@@ -74,8 +79,14 @@ def get_access() -> VaultAccess:
             tags=list(settings.llm_private_tags or []),
             dirs=list(settings.llm_private_dirs or []),
         )
+        from engineering_hub.vault.embed import embedder_from_settings
+
         _access = VaultAccess(
-            _vault_root(settings), privacy=privacy, db_path=vault_db_path(settings)
+            _vault_root(settings),
+            privacy=privacy,
+            db_path=vault_db_path(settings),
+            embedder=embedder_from_settings(settings),
+            embed_in_background=True,
         )
     return _access
 
@@ -106,13 +117,19 @@ def search(
     since: str | None = None,
     tags: list[str] | None = None,
     limit: int = 10,
+    mode: str = "auto",
 ) -> str:
-    """Find vault nodes by title, alias, tag or body text (full-text, BM25).
+    """Find vault nodes by title, alias, tag, body text and meaning.
 
+    mode: auto (hybrid once passages are embedded, else full-text) | hybrid |
+    lexical (exact words, names, acronyms) | semantic (same idea, other words).
     kind: journal | project | reference | root | agent | other.
     since: YYYY-MM-DD, journals on or after that date only.
-    Returns JSON hits with id, title, path, org link, score and a snippet."""
-    hits = get_access().search(query, kind=kind, since=_since(since), tags=tags, limit=limit)
+    Returns JSON hits with id, title, path, org link, score, a snippet and, in
+    hybrid mode, via: words | meaning | both."""
+    hits = get_access().search(
+        query, kind=kind, since=_since(since), tags=tags, limit=limit, mode=mode
+    )
     if not hits:
         return f"No vault nodes match {query!r}."
     return _dump([h.to_dict() for h in hits])
@@ -124,13 +141,17 @@ def passages(
     kind: str | None = None,
     since: str | None = None,
     limit: int = 8,
+    mode: str = "auto",
 ) -> str:
     """The best-matching passages (heading-sized chunks of text) for a query.
 
     Use this when you need the actual text to answer from, rather than which
     nodes exist. At most two passages per note. Each carries the node's ID and
-    org link, the heading path and the 1-based line it starts on."""
-    found = get_access().passages(query, kind=kind, since=_since(since), limit=limit)
+    org link, the heading path and the 1-based line it starts on.
+    mode: auto | hybrid | lexical | semantic, as for vault_search."""
+    found = get_access().passages(
+        query, kind=kind, since=_since(since), limit=limit, mode=mode
+    )
     if not found:
         return f"No vault passages match {query!r}."
     return _dump(
@@ -208,3 +229,21 @@ def unlinked_mentions(ref: str, limit: int = 30) -> str:
             }
         )
     return _dump(out) if out else f"No unlinked mentions in {note.path}."
+
+
+@mcp.tool
+def status() -> str:
+    """Index status: notes, passages, how many are embedded for semantic search,
+    and the last embedding error (for example Ollama not running). JSON."""
+    access = get_access()
+    stats = access.store.stats()
+    return _dump(
+        {
+            "root": str(access.root),
+            "files": stats["files"],
+            "private_files_hidden": stats["private_files"],
+            "passages": stats["chunks"],
+            "synced_at": stats["synced_at"],
+            "semantic": access.semantic_status(),
+        }
+    )

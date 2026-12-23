@@ -264,7 +264,7 @@ def test_mcp_tools_round_trip(access):
             names = {t.name for t in await client.list_tools()}
             assert names == {
                 "search", "passages", "get", "neighbors", "timeline", "context",
-                "unlinked_mentions",
+                "unlinked_mentions", "status",
             }
             hits = json.loads((await client.call_tool("search", {"query": "Acoustics Lab"})).data)
             assert hits[0]["id"] == ACOUSTICS_ID

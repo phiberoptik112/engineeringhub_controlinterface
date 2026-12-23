@@ -4542,9 +4542,12 @@ def cmd_vault(args: argparse.Namespace) -> int:
     if sub == "search":
         return _cmd_vault_search(args, settings, roam_dir, _out)
 
+    if sub == "embed":
+        return _cmd_vault_embed(args, settings, roam_dir, _out)
+
     console.print(
         "[yellow]Usage:[/yellow] engineering-hub vault "
-        "{health|review|postmortem|links|librarian|eval|usage|export-index|db|search}"
+        "{health|review|postmortem|links|librarian|eval|usage|export-index|db|search|embed}"
     )
     return 1
 
@@ -4658,13 +4661,20 @@ def _vault_access_for_cli(args: argparse.Namespace, settings, roam_dir: Path, *,
     from engineering_hub.llm.profiles import PrivacyRules
     from engineering_hub.mcp.vault import vault_db_path
     from engineering_hub.vault.access import VaultAccess
+    from engineering_hub.vault.embed import embedder_from_settings
 
     db = Path(args.db).expanduser() if getattr(args, "db", None) else vault_db_path(settings)
     privacy = PrivacyRules(
         tags=list(settings.llm_private_tags or []),
         dirs=list(settings.llm_private_dirs or []),
     )
-    return VaultAccess(roam_dir, privacy=privacy, db_path=db, include_private=private)
+    return VaultAccess(
+        roam_dir,
+        privacy=privacy,
+        db_path=db,
+        include_private=private,
+        embedder=embedder_from_settings(settings),
+    )
 
 
 def _cmd_vault_db(args: argparse.Namespace, settings, roam_dir: Path, _out) -> int:
@@ -4673,6 +4683,46 @@ def _cmd_vault_db(args: argparse.Namespace, settings, roam_dir: Path, _out) -> i
     _out(access.sync(rebuild=args.rebuild).summary())
     for key, value in access.store.stats().items():
         _out(f"  {key}: {value}")
+    sem = access.semantic_status()
+    if sem.get("enabled"):
+        _out(f"  semantic: {sem['embedded']}/{sem['chunks']} passages embedded ({sem['model']})")
+        if sem["embedded"] < sem["chunks"]:
+            _out("  run `engineering-hub vault embed` to embed the rest")
+    return 0
+
+
+def _cmd_vault_embed(args: argparse.Namespace, settings, roam_dir: Path, _out) -> int:
+    """``vault embed``: embed passages that have no vector yet (local Ollama)."""
+    import time
+
+    from engineering_hub.vault.embed import EmbedderUnavailable
+
+    access = _vault_access_for_cli(args, settings, roam_dir, private=False)
+    if access.embedder is None:
+        _out("Semantic search is turned off (ENGINEERING_HUB_VAULT_EMBED=0).")
+        return 1
+    if not access.embedder.is_available():
+        _out(
+            f"Ollama at {access.embedder.host} is not running or lacks "
+            f"{access.embedder.model!r}. Start it (ollama serve) and pull the model."
+        )
+        return 1
+    t0 = time.monotonic()
+
+    def progress(done: int, total: int) -> None:
+        if done == total or done % 320 == 0:
+            _out(f"  {done}/{total} passages")
+
+    try:
+        n = access.embed(progress=progress, limit=args.limit)
+    except EmbedderUnavailable as exc:
+        _out(f"Embedding stopped: {exc}")
+        return 1
+    sem = access.semantic_status()
+    _out(
+        f"Embedded {n} passages in {time.monotonic() - t0:.1f}s; "
+        f"{sem['embedded']}/{sem['chunks']} done ({sem['model']})."
+    )
     return 0
 
 
@@ -4684,7 +4734,9 @@ def _cmd_vault_search(args: argparse.Namespace, settings, roam_dir: Path, _out) 
     access = _vault_access_for_cli(args, settings, roam_dir, private=args.private)
     since = _date.fromisoformat(args.since) if args.since else None
     if args.passages:
-        found = access.passages(args.query, limit=args.limit, kind=args.kind, since=since)
+        found = access.passages(
+            args.query, limit=args.limit, kind=args.kind, since=since, mode=args.mode
+        )
         rows = [
             {**node.to_dict(), "section": c.heading, "line": c.line + 1, "text": c.text}
             for node, c in found
@@ -4697,13 +4749,16 @@ def _cmd_vault_search(args: argparse.Namespace, settings, roam_dir: Path, _out) 
             _out(f"{r['path']}:{r['line']}{where}\n  {r['link']}\n  " +
                  r["text"][:400].replace("\n", "\n  ") + "\n")
         return 0 if rows else 1
-    hits = access.search(args.query, kind=args.kind, since=since, limit=args.limit)
+    hits = access.search(
+        args.query, kind=args.kind, since=since, limit=args.limit, mode=args.mode
+    )
     if args.json:
         print(_json.dumps([h.to_dict() for h in hits], indent=2, ensure_ascii=False))
         return 0
     for h in hits:
         line = f":{h.line + 1}" if h.line is not None else ""
-        _out(f"{h.score:6.1f}  {h.node.path}{line}  {h.node.link}\n        {h.snippet}")
+        via = f"  ({h.via})" if h.via else ""
+        _out(f"{h.score:6.2f}  {h.node.path}{line}  {h.node.link}{via}\n        {h.snippet}")
     return 0 if hits else 1
 
 
@@ -5943,6 +5998,20 @@ def main() -> int:
         "--rebuild", action="store_true", help="Drop the cache and rebuild it from the notes"
     )
 
+    vault_embed = vault_sub.add_parser(
+        "embed",
+        help="Embed vault passages locally with Ollama for semantic search (only new ones)",
+    )
+    vault_embed.add_argument(
+        "--roam-dir", default=None, help="Org-roam root (default: parent of org_journal_dir)"
+    )
+    vault_embed.add_argument(
+        "--db", default=None, help="Cache file (default: <workspace>/.journaler/vault.db)"
+    )
+    vault_embed.add_argument(
+        "--limit", type=int, default=None, help="Embed at most this many (newest first)"
+    )
+
     vault_search = vault_sub.add_parser(
         "search",
         help="Full-text search of the vault (same ranking as the vault_search MCP tool)",
@@ -5961,6 +6030,12 @@ def main() -> int:
         "--passages", action="store_true", help="Print matching passages instead of nodes"
     )
     vault_search.add_argument("--json", action="store_true", help="JSON output")
+    vault_search.add_argument(
+        "--mode",
+        default="auto",
+        choices=["auto", "hybrid", "lexical", "semantic"],
+        help="auto: hybrid once passages are embedded (vault embed), else full-text",
+    )
     vault_search.add_argument(
         "--private",
         action="store_true",
