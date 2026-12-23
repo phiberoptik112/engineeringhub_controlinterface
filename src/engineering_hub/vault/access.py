@@ -30,14 +30,15 @@ Never edits notes.  Pure standard library apart from the package's own modules.
 
 from __future__ import annotations
 
+import logging
 import os
 import re
 import threading
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import date
 from pathlib import Path
-from typing import Any, Protocol
+from typing import TYPE_CHECKING, Any, Protocol
 
 from engineering_hub.vault.index import (
     DEFAULT_EXCLUDE_DIRS,
@@ -47,6 +48,18 @@ from engineering_hub.vault.index import (
 )
 from engineering_hub.vault.librarian import AGENT_HEADINGS, _fold
 from engineering_hub.vault.store import ChunkHit, SyncStats, VaultStore, fts_terms
+
+if TYPE_CHECKING:
+    from engineering_hub.vault.embed import VaultEmbedder
+
+logger = logging.getLogger(__name__)
+
+# Reciprocal rank fusion constant (the usual 60): how fast lower ranks fade.
+RRF_K = 60
+# Passages less similar than this to a query are not semantic matches.  nomic
+# embeddings of unrelated text reach about 0.6 on a real vault (measured).
+DEFAULT_MIN_SIMILARITY = 0.62
+SEARCH_MODES = ("auto", "hybrid", "lexical", "semantic")
 
 _WORD_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_+./-]*")
 _LINK_RE = re.compile(r"\[\[([^\[\]]+)\](?:\[([^\[\]]*)\])?\]")
@@ -115,12 +128,15 @@ class SearchHit:
     score: float
     snippet: str
     line: int | None = None
+    via: str | None = None  # hybrid search: "words", "meaning" or "both"
 
     def to_dict(self) -> dict[str, Any]:
         d = self.node.to_dict()
-        d.update({"score": round(self.score, 2), "snippet": self.snippet})
+        d.update({"score": round(self.score, 3), "snippet": self.snippet})
         if self.line is not None:
             d["line"] = self.line + 1
+        if self.via:
+            d["via"] = self.via
         return d
 
 
@@ -184,6 +200,46 @@ def _section_text(note: OrgNote, start: int, end: int, skip_heading: bool = True
     return "\n".join(_plain(ln) for ln in lines if _is_content(ln))
 
 
+def _hit_key(h: SearchHit) -> tuple[str, str | None]:
+    return (h.node.path, h.node.id if h.node.heading else None)
+
+
+def _fuse(lexical: list[SearchHit], semantic: list[SearchHit], *, key) -> list[SearchHit]:
+    """Reciprocal rank fusion of two node rankings.
+
+    Score is ``RRF_K * sum(1 / (RRF_K + rank))`` over the lists a node is in:
+    about 2 for first place in both, about 1 for first place in one.
+    """
+    fused: dict[Any, SearchHit] = {}
+    scores: dict[Any, float] = {}
+    seen_in: dict[Any, set[str]] = {}
+    for label, hits in (("words", lexical), ("meaning", semantic)):
+        for rank, h in enumerate(hits, 1):
+            k = key(h)
+            scores[k] = scores.get(k, 0.0) + RRF_K / (RRF_K + rank)
+            seen_in.setdefault(k, set()).add(label)
+            fused.setdefault(k, h)  # keep the lexical hit's snippet when in both
+    out = []
+    for k, h in fused.items():
+        via = "both" if len(seen_in[k]) == 2 else next(iter(seen_in[k]))
+        out.append(SearchHit(h.node, scores[k], h.snippet, h.line, via))
+    out.sort(key=lambda h: (-h.score, h.node.path))
+    return out
+
+
+def _fuse_chunks(lexical: list[ChunkHit], semantic: list[ChunkHit]) -> list[ChunkHit]:
+    """Reciprocal rank fusion of two chunk rankings (scores become fused scores)."""
+    by_id: dict[int, ChunkHit] = {}
+    scores: dict[int, float] = {}
+    for hits in (lexical, semantic):
+        for rank, c in enumerate(hits, 1):
+            scores[c.id] = scores.get(c.id, 0.0) + RRF_K / (RRF_K + rank)
+            by_id.setdefault(c.id, c)
+    out = [replace(c, score=scores[i]) for i, c in by_id.items()]
+    out.sort(key=lambda c: -c.score)
+    return out
+
+
 # ------------------------------------------------------------------- access
 
 
@@ -200,6 +256,9 @@ class VaultAccess:
         skip_sections: frozenset[str] | set[str] = AGENT_SECTIONS,
         db_path: Path | str | None = None,
         include_private: bool = False,
+        embedder: VaultEmbedder | None = None,
+        embed_in_background: bool = False,
+        min_similarity: float = DEFAULT_MIN_SIMILARITY,
     ) -> None:
         self.root = Path(root).expanduser().resolve()
         self.privacy = privacy
@@ -216,6 +275,17 @@ class VaultAccess:
         self.include_private = include_private
         self.store = VaultStore(db_path)
         self.last_sync: SyncStats | None = None
+        # Semantic search: an embedder, and optionally a thread that embeds new
+        # passages after each sync (the MCP server turns this on).
+        self.embedder = embedder
+        self.embed_in_background = embed_in_background
+        self.min_similarity = min_similarity
+        self.embed_error: str | None = None
+        self._embed_lock = threading.Lock()
+        self._embed_thread: threading.Thread | None = None
+        self._embed_again = False
+        self._embed_failed_at: float | None = None
+        self._qvec_cache: dict[str, list[float]] = {}
 
     # ------------------------------------------------------------ indexing
 
@@ -260,6 +330,89 @@ class VaultAccess:
         if private and not self.include_private:
             full = VaultIndex(full.root, {p: n for p, n in full.notes.items() if p not in private})
         self._index = full
+        self._kick_embedding()
+
+    # ---------------------------------------------------------- embeddings
+
+    def _kick_embedding(self) -> None:
+        """Start (or re-arm) the background embedding thread, if enabled."""
+        if not (self.embed_in_background and self.embedder is not None):
+            return
+        with self._embed_lock:
+            if self._embed_thread is not None and self._embed_thread.is_alive():
+                self._embed_again = True
+                return
+            # After a failure (Ollama not running), wait before trying again.
+            if self._embed_failed_at and time.monotonic() - self._embed_failed_at < 300:
+                return
+            self._embed_thread = threading.Thread(
+                target=self._embed_worker, name="vault-embed", daemon=True
+            )
+            self._embed_thread.start()
+
+    def _embed_worker(self) -> None:
+        assert self.embedder is not None
+        while True:
+            self._embed_again = False
+            try:
+                n = self.store.embed_pending(self.embedder)
+            except Exception as exc:  # noqa: BLE001 - background thread must not die loudly
+                self.embed_error = str(exc)
+                self._embed_failed_at = time.monotonic()
+                logger.warning("Vault embedding paused: %s", exc)
+                return
+            self.embed_error = None
+            self._embed_failed_at = None
+            if n:
+                logger.info("Embedded %d vault passages", n)
+            if not self._embed_again:
+                return
+
+    def wait_for_embeddings(self, timeout: float | None = None) -> None:
+        """Block until the background embedding thread is idle (tests, CLI)."""
+        t = self._embed_thread
+        if t is not None:
+            t.join(timeout)
+
+    def embed(self, *, progress=None, limit: int | None = None) -> int:
+        """Embed every passage that has no vector yet, now; returns how many."""
+        if self.embedder is None:
+            raise RuntimeError("No embedder configured")
+        self.index  # noqa: B018 - make sure vault.db is synced first
+        return self.store.embed_pending(self.embedder, progress=progress, limit=limit)
+
+    def semantic_status(self) -> dict[str, Any]:
+        """How far semantic search is: model, passages embedded, last error."""
+        self.index  # noqa: B018
+        total = self.store.stats()["chunks"]
+        if self.embedder is None:
+            return {"enabled": False, "chunks": total}
+        done = self.store.embedded_count(self.embedder.model)
+        return {
+            "enabled": True,
+            "model": self.embedder.model,
+            "chunks": total,
+            "embedded": done,
+            "error": self.embed_error,
+        }
+
+    def _query_vector(self, query: str) -> list[float] | None:
+        """The query's embedding, or None when semantic search can't run."""
+        if self.embedder is None or self.store.embedded_count(self.embedder.model) == 0:
+            return None
+        cached = self._qvec_cache.get(query)
+        if cached is not None:
+            return cached
+        try:
+            vec = self.embedder.embed_query(query)
+        except Exception as exc:  # noqa: BLE001 - fall back to full-text search
+            self.embed_error = str(exc)
+            logger.warning("Query embedding failed, using full-text search only: %s", exc)
+            return None
+        if len(self._qvec_cache) > 128:
+            self._qvec_cache.clear()
+        self._qvec_cache[query] = vec
+        return vec
 
     @property
     def _sees_private(self) -> bool:
@@ -374,18 +527,91 @@ class VaultAccess:
         since: date | None = None,
         tags: list[str] | None = None,
         limit: int = 10,
+        mode: str = "auto",
     ) -> list[SearchHit]:
-        """Rank nodes for *query*: BM25 over chunks, plus title/alias/tag boosts.
+        """Rank nodes for *query*.
 
-        Full-text (FTS5, porter stemming), not semantic: good for names,
-        acronyms and words you actually wrote.  A node's score is its best
-        chunk's, so a long note doesn't win just by being long.  Heading nodes
-        are returned when the best chunk sits under a heading with its own ID.
-        *since* keeps journal days on or after that date only.
+        *mode*:
+
+        - ``lexical``  full-text only (FTS5 BM25 with stemming, plus title,
+          alias, tag and exact-word boosts): names, acronyms, words you wrote
+        - ``semantic`` embeddings only: passages that mean the same thing in
+          other words
+        - ``hybrid``   both lists fused by reciprocal rank; each hit says
+          whether it matched by ``words``, ``meaning`` or ``both``
+        - ``auto``     hybrid when passages have been embedded, else lexical
+
+        A node's score is its best chunk's, so a long note doesn't win just by
+        being long.  Heading nodes are returned when the best chunk sits under
+        a heading with its own ID.  *since* keeps journal days on or after that
+        date only.
         """
+        if mode not in SEARCH_MODES:
+            raise ValueError(f"mode must be one of {', '.join(SEARCH_MODES)}")
         q = query.strip()
         if not q:
             return []
+        pool = max(limit * 3, 30)
+        lexical = [] if mode == "semantic" else self._lexical_search(q, kind, since, tags, pool)
+        if mode == "lexical":
+            return lexical[:limit]
+        qvec = self._query_vector(q)
+        if qvec is None:
+            return [] if mode == "semantic" else lexical[:limit]
+        semantic = self._semantic_search(q, qvec, kind, since, tags, pool)
+        if mode == "semantic":
+            return semantic[:limit]
+        return _fuse(lexical, semantic, key=_hit_key)[:limit]
+
+    def _semantic_search(
+        self,
+        q: str,
+        qvec: list[float],
+        kind: str | None,
+        since: date | None,
+        tags: list[str] | None,
+        limit: int,
+    ) -> list[SearchHit]:
+        assert self.embedder is not None
+        idx = self.index
+        want_tags = {t.lower() for t in tags or []}
+        terms, q_lower = fts_terms(q), q.lower()
+        best: dict[tuple[str, str | None], ChunkHit] = {}
+        for c in self.store.vector_search(
+            qvec,
+            self.embedder.model,
+            kind=kind,
+            since=since,
+            include_private=self._sees_private,
+            limit=limit * 6,
+        ):
+            if c.score < self.min_similarity:
+                break
+            note = idx.notes.get(c.path)
+            if note is None:
+                continue
+            if want_tags and not want_tags <= {t.lower() for t in note.tags}:
+                continue
+            hid = c.node_id if c.node_id and c.node_id != note.node_id else None
+            best.setdefault((c.path, hid), c)
+        hits = []
+        for (path, hid), c in best.items():
+            note = idx.notes[path]
+            heading = next((h for h in note.headings if h.node_id == hid), None) if hid else None
+            snippet, line = self._best_line(c, terms, q_lower)
+            hits.append(SearchHit(self.ref(note, heading), c.score, snippet, line))
+        hits.sort(key=lambda h: (-h.score, h.node.path))
+        return hits[:limit]
+
+    def _lexical_search(
+        self,
+        q: str,
+        kind: str | None,
+        since: date | None,
+        tags: list[str] | None,
+        limit: int,
+    ) -> list[SearchHit]:
+        """Full-text node ranking: BM25 over chunks plus name/tag/word boosts."""
         idx = self.index
         q_lower = q.lower()
         terms = fts_terms(q)
@@ -473,21 +699,42 @@ class VaultAccess:
         kind: str | None = None,
         since: date | None = None,
         exclude_paths: list[str] | set[str] = (),
+        mode: str = "auto",
     ) -> list[tuple[NodeRef, ChunkHit]]:
-        """The best-matching chunks themselves (not nodes), at most *per_note* each."""
+        """The best-matching chunks themselves (not nodes), at most *per_note* each.
+
+        *mode* works as in :meth:`search`; in hybrid mode the two chunk lists
+        are fused by reciprocal rank and each chunk's ``score`` is the fused one.
+        """
+        if mode not in SEARCH_MODES:
+            raise ValueError(f"mode must be one of {', '.join(SEARCH_MODES)}")
         if not query.strip():
             return []
         idx = self.index
-        out: list[tuple[NodeRef, ChunkHit]] = []
-        per: dict[str, int] = {}
-        for c in self.store.search(
-            query,
+        opts = dict(
             kind=kind,
             since=since,
             include_private=self._sees_private,
             exclude_paths=exclude_paths,
             limit=limit * 10,
-        ):
+        )
+        lexical = [] if mode == "semantic" else self.store.search(query, **opts)
+        chunks = lexical
+        if mode != "lexical":
+            qvec = self._query_vector(query)
+            if qvec is not None:
+                assert self.embedder is not None
+                semantic = [
+                    c
+                    for c in self.store.vector_search(qvec, self.embedder.model, **opts)
+                    if c.score >= self.min_similarity
+                ]
+                chunks = semantic if mode == "semantic" else _fuse_chunks(lexical, semantic)
+            elif mode == "semantic":
+                chunks = []
+        out: list[tuple[NodeRef, ChunkHit]] = []
+        per: dict[str, int] = {}
+        for c in chunks:
             note = idx.notes.get(c.path)
             if note is None or not c.text.strip() or per.get(c.path, 0) >= per_note:
                 continue

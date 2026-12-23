@@ -381,6 +381,14 @@ class Settings(BaseSettings):
         default=0.35,
         description="Minimum cosine similarity for memory results (0.0-1.0)",
     )
+    memory_capture_journal: bool = Field(
+        default=False,
+        description=(
+            "Copy recent journal sections into memory.db (legacy). Off by default: "
+            "agents read journals through the search_vault tool and the vault_ MCP "
+            "tools, which index the org files directly (vault.db)."
+        ),
+    )
 
     # Document ingest chunking settings
     chunk_enabled: bool = Field(
@@ -1348,6 +1356,8 @@ class Settings(BaseSettings):
                 flat_config["memory_search_k"] = mem["search_k"]
             if mem.get("threshold") is not None:
                 flat_config["memory_search_threshold"] = mem["threshold"]
+            if mem.get("capture_journal") is not None:
+                flat_config["memory_capture_journal"] = bool(mem["capture_journal"])
 
         if "chunking" in config:
             chunking = config["chunking"]

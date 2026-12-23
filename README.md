@@ -335,8 +335,9 @@ Briefs go to `outputs/librarian/librarian-<timestamp>.org` with a JSON sidecar, 
 | Tool | What it returns |
 |---|---|
 | `vault_context` | A markdown pack on a topic, sized to a character budget: the node, its recent journal sections newest first, passages elsewhere that name it, and a line on each linked note. For a query that isn't a node, the best-matching passages. Start here. |
-| `vault_search` | Nodes ranked by full-text search (BM25 with stemming) plus title, alias and tag matches, with snippets. Filters: `kind`, `since`, `tags`. |
-| `vault_passages` | The matching text itself: heading-sized passages with their node ID, section and line. Use it to answer from the notes. |
+| `vault_search` | Nodes ranked by hybrid search: full-text (BM25 with stemming, plus title, alias and tag matches) fused with semantic similarity. Each hit says whether it matched by `words`, `meaning` or `both`. Filters: `kind`, `since`, `tags`; `mode`: `auto`, `hybrid`, `lexical`, `semantic`. |
+| `vault_passages` | The matching text itself: heading-sized passages with their node ID, section and line. Use it to answer from the notes. Same `mode` choices. |
+| `vault_status` | Notes, passages, how many are embedded, and the last embedding error. |
 | `vault_get` | One node by ID, path, title or alias (heading nodes too), with its text, links and backlinks. |
 | `vault_neighbors` | Outgoing links and backlinks. |
 | `vault_timeline` | Journal sections that link to or name a node, newest first. A `** Resonance` heading counts when "Resonance" is the node's title or alias. |
@@ -345,6 +346,10 @@ Briefs go to `outputs/librarian/librarian-<timestamp>.org` with a JSON sidecar, 
 Every result carries the node's org-roam ID and a ready-made `[[id:...][title]]` link. Notes covered by `llm_privacy` (private tags or folders) are always left out, because MCP callers are usually cloud models. Sections agents write (Morning Briefing, Topic Finder and the rest of the librarian's list) are skipped in search, timelines and context packs. The index refreshes itself when any `.org` file changes. The vault root is the parent of `org_journal_dir`; set `ENGINEERING_HUB_VAULT_ROOT` to override it.
 
 Search runs on `vault.db`, a SQLite cache in `<workspace>/.journaler/vault.db` (`ENGINEERING_HUB_VAULT_DB` overrides it). It holds every file, node, alias, link and passage, with an FTS5 index over the passages. Only files whose mtime or size changed are re-read, so keeping it fresh costs milliseconds; a full build of about 500 notes takes around 0.1 s. The `.org` files remain the source of truth: deleting `vault.db` is safe, and it is rebuilt on the next call. Inspect it with `sqlite3`.
+
+**Semantic search.** Passages are embedded locally with Ollama (`ollama.embed_model`, default `nomic-embed-text`; nothing leaves the machine), with the title and heading path in front of each passage and nomic's `search_document:` / `search_query:` prefixes. Vectors are stored in `vault.db` keyed by a hash of the passage text, so an edit re-embeds only the passages that changed, and vectors survive cache rebuilds. The MCP server embeds new passages on a background thread after each sync; `engineering-hub vault embed` does it in the foreground (about 25 s for 3,000 passages). Until passages are embedded, or when Ollama isn't running, `auto` search is plain full-text. Matches below a cosine of 0.62 are dropped, which keeps unrelated queries from returning noise. Set `ENGINEERING_HUB_VAULT_EMBED=0` to turn semantic search off.
+
+**Agents.** Orchestrator agents that have `search_memory` also get `search_vault`, which returns hybrid-search passages from the vault (private notes excluded). Journal sections are no longer copied into `memory.db`; set `memory.capture_journal: true` to bring that back.
 
 Claude Code: `claude mcp add engineering-brain -- /path/to/.venv/bin/engineering-hub mcp-server`.
 
@@ -361,6 +366,8 @@ From a shell (same ranking and privacy rules as the MCP tools):
 ```bash
 engineering-hub vault search "thiele small"              # ranked nodes with snippets
 engineering-hub vault search "roll-off" --passages --json  # passage text, for scripts
+engineering-hub vault search "quiet fan" --mode semantic  # meaning only
+engineering-hub vault embed                              # embed new passages (local Ollama)
 engineering-hub vault db                                 # sync vault.db and show its counts
 engineering-hub vault db --rebuild                       # drop and rebuild it
 ```
