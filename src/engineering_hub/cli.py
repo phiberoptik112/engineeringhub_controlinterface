@@ -4545,9 +4545,20 @@ def cmd_vault(args: argparse.Namespace) -> int:
     if sub == "embed":
         return _cmd_vault_embed(args, settings, roam_dir, _out)
 
+    if sub == "check":
+        from engineering_hub.vault.check import main as check_main
+
+        argv = ["--root", str(roam_dir)]
+        if args.base:
+            argv += ["--base", args.base]
+        for flag in ("all", "strict", "json", "github"):
+            if getattr(args, flag):
+                argv.append(f"--{flag}")
+        return check_main(argv)
+
     console.print(
         "[yellow]Usage:[/yellow] engineering-hub vault "
-        "{health|review|postmortem|links|librarian|eval|usage|export-index|db|search|embed}"
+        "{health|review|postmortem|links|librarian|eval|usage|export-index|db|search|embed|check}"
     )
     return 1
 
@@ -5996,6 +6007,25 @@ def main() -> int:
     )
     vault_db.add_argument(
         "--rebuild", action="store_true", help="Drop the cache and rebuild it from the notes"
+    )
+
+    vault_check = vault_sub.add_parser(
+        "check",
+        help="Check changes since a git base against the vault's editing rules (CI)",
+    )
+    vault_check.add_argument(
+        "--roam-dir", default=None, help="Org-roam root (default: parent of org_journal_dir)"
+    )
+    vault_check.add_argument(
+        "--base", default=None, help="Base ref (default: the PR base in Actions, else origin/main)"
+    )
+    vault_check.add_argument(
+        "--all", action="store_true", help="Report standing problems in the whole vault"
+    )
+    vault_check.add_argument("--strict", action="store_true", help="With --all, fail on errors")
+    vault_check.add_argument("--json", action="store_true", help="JSON output")
+    vault_check.add_argument(
+        "--github", action="store_true", help="GitHub Actions annotations (default in Actions)"
     )
 
     vault_embed = vault_sub.add_parser(

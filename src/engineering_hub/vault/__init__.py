@@ -4,8 +4,10 @@ The vault package parses every ``.org`` file under the roam root into nodes,
 headings, tags and links, resolves those links into a note-level graph, and
 builds health metrics and bounded review contexts on top of it.
 
-Nothing in this package edits notes.  Reviews are written as proposal files
-under the workspace ``outputs/`` tree for a human to accept or reject.
+Notes are edited only through :mod:`engineering_hub.vault.writer`, which checks
+every change against :mod:`engineering_hub.vault.policy` (the same rules
+``vault check`` applies to pull requests).  Reviews are written as proposal
+files under the workspace ``outputs/`` tree for a human to accept or reject.
 """
 
 from engineering_hub.vault.health import (
