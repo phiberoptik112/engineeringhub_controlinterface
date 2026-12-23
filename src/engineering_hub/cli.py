@@ -4651,19 +4651,20 @@ def cmd_route(args: argparse.Namespace) -> int:
 
 
 def _vault_access_for_cli(args: argparse.Namespace, settings, roam_dir: Path, *, private: bool):
-    """A VaultAccess on the shared vault.db; privacy rules applied unless *private*."""
+    """A VaultAccess on the shared vault.db; private notes hidden unless *private*.
+
+    The privacy rules are always passed, so the flags in the shared vault.db stay
+    right whichever caller synced it last."""
     from engineering_hub.llm.profiles import PrivacyRules
     from engineering_hub.mcp.vault import vault_db_path
     from engineering_hub.vault.access import VaultAccess
 
     db = Path(args.db).expanduser() if getattr(args, "db", None) else vault_db_path(settings)
-    privacy = None
-    if not private:
-        privacy = PrivacyRules(
-            tags=list(settings.llm_private_tags or []),
-            dirs=list(settings.llm_private_dirs or []),
-        )
-    return VaultAccess(roam_dir, privacy=privacy, db_path=db)
+    privacy = PrivacyRules(
+        tags=list(settings.llm_private_tags or []),
+        dirs=list(settings.llm_private_dirs or []),
+    )
+    return VaultAccess(roam_dir, privacy=privacy, db_path=db, include_private=private)
 
 
 def _cmd_vault_db(args: argparse.Namespace, settings, roam_dir: Path, _out) -> int:

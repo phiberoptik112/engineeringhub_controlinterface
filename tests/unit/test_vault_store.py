@@ -219,3 +219,18 @@ def test_explicit_sync_rebuild(vault):
     access.index  # noqa: B018
     assert access.sync(rebuild=True).rebuilt
     assert not access.sync().changed
+
+
+def test_include_private_keeps_flags_in_shared_db(vault, tmp_path):
+    db = tmp_path / "vault.db"
+    rules = PrivacyRules(tags=["private"])
+    VaultAccess(vault, privacy=rules, refresh_interval=0, db_path=db).index  # noqa: B018
+    sees_all = VaultAccess(
+        vault, privacy=rules, refresh_interval=0, db_path=db, include_private=True
+    )
+    assert any(n.path == "projects/secret.org" for n, _ in sees_all.passages("budget numbers"))
+    assert sees_all.resolve("Secret Project") is not None
+    # The shared cache still marks the note private for other callers.
+    assert VaultStore(db).stats()["private_files"] == 1
+    hidden = VaultAccess(vault, privacy=rules, refresh_interval=0, db_path=db)
+    assert all(n.path != "projects/secret.org" for n, _ in hidden.passages("budget numbers"))

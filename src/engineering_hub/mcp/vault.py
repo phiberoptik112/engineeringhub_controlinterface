@@ -179,9 +179,10 @@ def timeline(ref: str, since: str | None = None, limit: int = 20) -> str:
 @mcp.tool
 def context(topic: str, budget_chars: int = 24000, since: str | None = None) -> str:
     """Markdown context pack on a topic: the node, its recent journal mentions,
-    and summaries of linked notes, within budget_chars. Falls back to search
-    hits when topic is not a node name. Use this first when you need
-    background on a project or person the user mentions."""
+    passages elsewhere that name it, and summaries of linked notes, within
+    budget_chars. When topic is not a node name, the best-matching passages.
+    Use this first when you need background on a project or person the user
+    mentions."""
     return get_access().context_pack(topic, budget_chars=budget_chars, since=_since(since))
 
 

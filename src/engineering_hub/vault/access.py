@@ -22,6 +22,8 @@ the store lives in memory and is built on first use.
 
 When *privacy* rules are given, private notes are dropped before anything is
 returned, which is what the MCP layer does because its callers are cloud models.
+``include_private=True`` keeps them visible to this caller while still flagging
+them in ``vault.db``.
 
 Never edits notes.  Pure standard library apart from the package's own modules.
 """
@@ -197,6 +199,7 @@ class VaultAccess:
         refresh_interval: float = 5.0,
         skip_sections: frozenset[str] | set[str] = AGENT_SECTIONS,
         db_path: Path | str | None = None,
+        include_private: bool = False,
     ) -> None:
         self.root = Path(root).expanduser().resolve()
         self.privacy = privacy
@@ -208,6 +211,9 @@ class VaultAccess:
         self._stamp: tuple[int, float] | None = None
         self._checked_at = 0.0
         self.private_count = 0
+        # Privacy rules always set the private flags in vault.db (it may be shared
+        # with other callers); include_private only decides what *this* caller sees.
+        self.include_private = include_private
         self.store = VaultStore(db_path)
         self.last_sync: SyncStats | None = None
 
@@ -251,9 +257,13 @@ class VaultAccess:
         self.last_sync = self.store.sync(
             full, private=private, skip_sections=self.skip_sections, rebuild=full_rebuild
         )
-        if private:
+        if private and not self.include_private:
             full = VaultIndex(full.root, {p: n for p, n in full.notes.items() if p not in private})
         self._index = full
+
+    @property
+    def _sees_private(self) -> bool:
+        return self.privacy is None or self.include_private
 
     def sync(self, *, rebuild: bool = False) -> SyncStats:
         """Re-read the vault now and sync ``vault.db`` (fully, with *rebuild*)."""
@@ -387,7 +397,7 @@ class VaultAccess:
             q,
             kind=kind,
             since=since,
-            include_private=self.privacy is None,
+            include_private=self._sees_private,
             limit=max(200, limit * 20),
         )
 
@@ -474,7 +484,7 @@ class VaultAccess:
             query,
             kind=kind,
             since=since,
-            include_private=self.privacy is None,
+            include_private=self._sees_private,
             exclude_paths=exclude_paths,
             limit=limit * 10,
         ):
