@@ -53,8 +53,14 @@ def route_natural_language_task(
     mode: str,
     pending_tasks_file: Path,
     run_agent_command: Callable[[str], str],
+    run_action: Callable[[str, dict[str, Any]], str] | None = None,
 ) -> RoutedChatResult | None:
     """Route a non-slash message to an agent or queue proposal when appropriate.
+
+    *run_action* runs a Hub action (``director.actions``) and returns its text.
+    When given, agents that need more than a one-line task go through their
+    action instead of ``/agent``: the weekly reviewer runs ``weekly_review`` so
+    it gets the assembled week (journals, hubs, last week's ledger).
 
     Returns ``None`` when the message should continue through the conversational
     Journaler model path.
@@ -73,8 +79,11 @@ def route_natural_language_task(
 
     if kind == "immediate_task":
         agent = _resolve_agent(payload.get("agent_type"), desc, delegator)
-        cmd = _agent_command(agent, desc, payload.get("project_id"))
-        agent_result = run_agent_command(cmd)
+        if agent == "weekly-reviewer" and run_action is not None:
+            agent_result = run_action("weekly_review", {"focus": desc})
+        else:
+            cmd = _agent_command(agent, desc, payload.get("project_id"))
+            agent_result = run_agent_command(cmd)
         response = f"**@{agent}**\n\n{agent_result}"
         engine.inject_turn(message, response)
         return RoutedChatResult(
@@ -92,6 +101,22 @@ def route_natural_language_task(
         return RoutedChatResult(response=response)
 
     return None
+
+
+def hub_action_runner(settings: Any, delegator: Any | None) -> Callable[[str, dict[str, Any]], str]:
+    """A ``run_action`` callback over :class:`~engineering_hub.director.actions.HubActions`."""
+    from engineering_hub.director.actions import HubActions
+
+    hub = HubActions(settings, delegator=delegator)
+
+    def _run(name: str, args: dict[str, Any]) -> str:
+        result = hub.run(name, args)
+        text = result.as_markdown()
+        if result.output_path:
+            text += f"\n\n_Saved to `{result.output_path}`_"
+        return text if result.ok else f"**{name} failed:** {text}"
+
+    return _run
 
 
 def _agent_command(agent: str, description: str, project_id: Any) -> str:
