@@ -15,6 +15,16 @@ _KEYWORD_LINE = re.compile(r"^\s*#\+[A-Za-z_]+:.*\n", re.MULTILINE)
 # Matches a top-level org heading:  * Heading Text
 _TOP_HEADING = re.compile(r"^\* (.+)$", re.MULTILINE)
 
+# Matches a sub-heading (** or deeper):  ** Topic
+_SUB_HEADING = re.compile(r"^(\*{2,})\s+(.+?)\s*$", re.MULTILINE)
+
+# Property drawers under headings (e.g. a heading that is its own org-roam node)
+_ANY_PROPERTIES_BLOCK = re.compile(r"^\s*:PROPERTIES:.*?^\s*:END:\s*\n?", re.DOTALL | re.MULTILINE)
+
+# Section name for text written above the first top-level heading.  Daily
+# entries often open with the day's most important reflection there.
+PREAMBLE_SECTION = "Preamble (above first heading)"
+
 
 @dataclass
 class OrgDayEntry:
@@ -75,7 +85,7 @@ class OrgJournalReader:
                 continue
 
             for heading, body in entry.sections.items():
-                body_stripped = body.strip()
+                body_stripped = _ANY_PROPERTIES_BLOCK.sub("", body).strip()
                 lines.append(f"### {heading}")
                 if body_stripped:
                     lines.append(body_stripped)
@@ -110,21 +120,33 @@ class OrgJournalReader:
     def _split_sections(self, text: str) -> dict[str, str]:
         """Split org text on top-level `* Heading` markers.
 
-        Returns an ordered dict of {heading: body_text}.
-        Any content before the first heading is discarded (usually blank).
+        Returns an ordered dict of {heading: body_text}.  Non-blank text above
+        the first heading is kept as :data:`PREAMBLE_SECTION`.  Sub-headings
+        (``**`` and deeper) become markdown ``####`` lines so topic boundaries
+        inside a section survive.  Bodies keep one output line per input line:
+        ``OrgTaskParser`` maps section lines back to file lines.
         """
         headings = list(_TOP_HEADING.finditer(text))
-        if not headings:
-            return {}
 
         sections: dict[str, str] = {}
+        preamble = text[: headings[0].start()] if headings else text
+        if preamble.strip():
+            sections[PREAMBLE_SECTION] = self._render_body(preamble)
+
         for i, match in enumerate(headings):
             heading = match.group(1).strip()
             body_start = match.end()
             body_end = headings[i + 1].start() if i + 1 < len(headings) else len(text)
-            body = text[body_start:body_end]
-            # Collapse sub-headings (** or deeper) into plain text by stripping leading *s
-            body = re.sub(r"^\*{2,}\s+", "  ", body, flags=re.MULTILINE)
-            sections[heading] = body
+            sections[heading] = self._render_body(text[body_start:body_end])
 
         return sections
+
+    @staticmethod
+    def _render_body(body: str) -> str:
+        """Turn ``** Topic`` into ``#### Topic`` (``*** Sub`` into ``##### Sub``)."""
+
+        def _sub(m: re.Match[str]) -> str:
+            depth = min(len(m.group(1)), 4)  # ** -> ####, *** -> #####, deeper capped
+            return "#" * (depth + 2) + " " + m.group(2)
+
+        return _SUB_HEADING.sub(_sub, body)

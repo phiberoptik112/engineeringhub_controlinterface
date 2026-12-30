@@ -146,6 +146,9 @@ class AgentWorker:
                     system_prompt.rstrip() + "\n\n" + DIAGNOSTIC_CONTEXT_AUDIT_ADDENDUM
                 )
 
+            if agent_type == AgentType.CAREER_COACH:
+                context = self._with_career_context(context)
+
             user_message = self._build_user_message(
                 task, context, override_description=cleaned_description
             )
@@ -507,6 +510,15 @@ class AgentWorker:
     # ------------------------------------------------------------------
     # Message building
     # ------------------------------------------------------------------
+
+    def _with_career_context(self, context: str) -> str:
+        """Append the vault's job-search hub and recent career journal passages."""
+        from engineering_hub.context.career_context import build_career_context
+
+        block = build_career_context(self._org_journal_dir)
+        if not block:
+            return context
+        return f"{context.rstrip()}\n\n{block}" if context.strip() else block
 
     def _build_user_message(
         self,

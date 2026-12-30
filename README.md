@@ -1193,8 +1193,12 @@ Output: review comments + revised document under `outputs/docs/`.
 
 ---
 
-**`weekly-reviewer`** — Summarize recent work across the workspace, surface open loops, and produce a project status overview.
-Output: markdown weekly review under `outputs/`.
+**`weekly-reviewer`** — Review the week across every kind of thread in the journal (work, side projects, career and job search, personal), surface open loops, and keep a **Topic Ledger** that carries threads from week to week.
+Output: markdown weekly review under `outputs/reviews/`.
+
+`engineering-hub weekly-review [--days N] [--focus TEXT]` builds the full context: the journals (including text above the first heading, and `**` subheadings), agent work, recent outputs, the vault's **Topic hubs** table (`CLAUDE.md` in the vault, with a kind per hub), the Journaler's `topics.yaml`, and the previous review's Topic Ledger. The ledger lists active threads with weeks running, **proposed hubs** for recurring threads with no home node, link suggestions, and headings whose content belongs to a different topic. Passages are classified by content, not by the heading they sit under.
+
+**`career-coach`** (`@career:`, `@job-search:`) gets the vault's job-search hub note (any `life` hub whose name says job/career/resume) and the last three weeks of journal passages about the search, wherever they were written. Aliases now resolve for overnight journal tasks too, not just `/agent`.
 
 ```text
 /agent weekly-reviewer summarize this week's work and open loops across all active projects

@@ -82,7 +82,7 @@ DEFAULT_AGENT_CONFIGS = {
         prompt_file="weekly-reviewer.txt",
         model_class=ModelClass.REASONING,
         tools=[],
-        max_tokens=6000,
+        max_tokens=8000,
     ),
     AgentType.LATEX_WRITER: AgentConfig(
         agent_type=AgentType.LATEX_WRITER,

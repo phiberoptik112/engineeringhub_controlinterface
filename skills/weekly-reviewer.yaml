@@ -12,11 +12,12 @@ domain_triggers:
   - what fell through
 
 description: |
-  Analyzes a week's worth of org-roam journal entries, agent outputs, and project activity
-  to surface patterns, open loops, and actionable focus areas. Looks for items falling
-  through the cracks, connects dots across different projects and days, and assesses
-  whether the agent delegation pipeline is functioning. Produces a scannable weekly review
-  readable in under 2 minutes. Best run once per week with the full journal context.
+  Reviews a week of org-roam journal entries, agent outputs and project activity across
+  every kind of thread: paid work, side projects, career and job search, and personal
+  reflection. Surfaces open loops and patterns, and connects dots across days and kinds.
+  Ends with a Topic Ledger that the next review reads back, so threads carry week to week
+  and recurring ones are proposed as vault hubs. Classifies passages by content, not by
+  the heading they sit under.
 
 when_to_use:
   - User wants a weekly review of their journal and project activity
@@ -24,6 +25,7 @@ when_to_use:
   - User wants to assess agent delegation effectiveness over the past week
   - User needs a structured summary before a planning session
   - User wants to identify open loops and patterns across the week
+  - User wants recurring career or personal threads tracked and given a home node
 
 invocation_examples:
   - "/agent weekly-reviewer summarize this week's work and open loops"
@@ -41,11 +43,13 @@ parameters:
 output:
   format: markdown
   structure:
-    - Week at a Glance (entry count, date range, top themes)
-    - This Week's Themes (3-5 themes, synthesized)
+    - Week at a Glance (entry count, date range, threads)
+    - This Week's Threads (3-6, each with kind, weeks running and hub)
+    - Career & Job Search (only when present)
+    - Energy & Wellbeing (only when present; summarized, never quoted)
     - Open Loops
     - Agent Work This Week
     - Connections You Might Have Missed
-    - Gaps
     - Suggested Focus for Next Week
+    - Topic Ledger (active threads, proposed hubs, link suggestions, heading mismatches)
   output_dir: reviews
