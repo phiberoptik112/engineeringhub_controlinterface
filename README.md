@@ -374,6 +374,52 @@ engineering-hub vault db --rebuild                       # drop and rebuild it
 
 The same API is available in Python as `engineering_hub.vault.access.VaultAccess` (pass `db_path=` to use the on-disk cache; without it the cache lives in memory).
 
+#### Writing to the vault: Writer, policy and `vault check`
+
+Agents change notes only through `engineering_hub.vault.writer.VaultWriter`. Every edit is checked against the vault's rules (`engineering_hub.vault.policy`, taken from the vault's `CLAUDE.md`) before anything touches disk; a violation raises `PolicyViolation` and nothing is written. Writes are atomic, and `dry_run=True` returns the diff instead.
+
+| Rule | Severity |
+|---|---|
+| An existing `:ID:` is changed or removed (deleting a node counts; renaming a file doesn't) | error |
+| A duplicate ID or an `id:` link to an unknown ID is introduced | error |
+| A protected path changes (`attachments/`, `engineering-hub/memory.db*`, `scratch/`, `.journaler/`, `code_projects.local.yaml`) | error |
+| Journals: a line the human wrote is reworded, moved or removed (links are compared by their visible text, so wrapping a phrase in a link is fine) | error |
+| Journals: agent text added outside an agent-labeled heading (`** Agent summary`, `* Agent Conversation`, Morning Briefing, ...) | error |
+| Journals: top-level sections removed or reordered | error |
+| New node without `:ID:` or `#+title` | error |
+| Link added inside a journal heading; node file not named `YYYYMMDD-snake_case.org`; more than half of a note rewritten | warning |
+
+Only problems a change introduces are reported, so the vault's old duplicate IDs don't block unrelated work; `--all` lists the standing ones.
+
+```python
+from engineering_hub.vault.writer import VaultWriter, VaultChangeSet
+
+w = VaultWriter(vault_root, actor="librarian")
+w.create_node("Open Loops", "Design notes.", folder="projects", aliases=["loops"])
+w.append_under("journal/2026-12-22.org", "Agent summary", "Linked 3 topics.", parent="Today's Notes")
+w.add_link("journal/2026-12-22.org", "Sesame", "2e4d2c11-...")
+
+# Propose instead of write: a branch in a temporary worktree, committed with an
+# "Agent:" trailer, re-checked as a whole, optionally pushed with a PR opened.
+cs = VaultChangeSet(vault_root, "agent/links-dec-22", actor="librarian",
+                    message="Add links to Dec 22", push=True, open_pr=True)
+with cs as w:
+    w.add_link("journal/2026-12-22.org", "Sesame", "2e4d2c11-...")
+print(cs.result.pr_url)
+```
+
+The same rules check a git change set, for CI or a pre-push hook:
+
+```bash
+engineering-hub vault check                    # working tree vs merge base of origin/main
+engineering-hub vault check --base main --json
+engineering-hub vault check --all              # standing problems in the whole vault
+# In CI, from a plain checkout (standard library only, no pip install):
+PYTHONPATH=hub/src python -m engineering_hub.vault.check --root vault
+```
+
+Inside GitHub Actions it compares against the PR's base and prints annotations that show on the diff; the exit status is 1 on any error.
+
 ### 12. Model Profiles: DeepSeek on Ollama Cloud, Qwen Locally
 
 `llm_profiles` names extra models next to the global `llm_provider`, so one job can run on a bigger model without moving everything. DeepSeek V4.1 Flash is too large for a laptop, but Ollama Cloud serves it through the local Ollama you already run:

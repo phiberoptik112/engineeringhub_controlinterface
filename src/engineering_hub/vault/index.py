@@ -197,6 +197,13 @@ def _parse_aliases(value: str) -> list[str]:
 def parse_org_file(abs_path: Path, rel_path: str) -> OrgNote:
     """Parse a single org file into an :class:`OrgNote`."""
     text = abs_path.read_text(encoding="utf-8", errors="replace")
+    return parse_org_text(text, rel_path, abs_path)
+
+
+def parse_org_text(text: str, rel_path: str, abs_path: Path | None = None) -> OrgNote:
+    """Parse org text (for example an older git revision) into an :class:`OrgNote`."""
+    if abs_path is None:
+        abs_path = Path(rel_path)
     lines = text.splitlines()
     note = OrgNote(path=rel_path, abs_path=abs_path, lines=lines)
 
