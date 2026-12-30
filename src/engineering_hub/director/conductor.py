@@ -96,6 +96,21 @@ class ConductorReply:
     actions: list[tuple[str, bool]] = field(default_factory=list)  # (name, ok) that ran
     outputs: list[str] = field(default_factory=list)  # full result text, for display
     output_paths: list[Path] = field(default_factory=list)
+    log: list[str] = field(default_factory=list)  # one line per action, kept in history
+
+
+HISTORY_RESULT_CHARS = 300
+
+
+def _history_text(reply: ConductorReply) -> str:
+    """The assistant turn as remembered: which actions ran, then the reply.
+
+    Without the action log the model sees past answers with no evidence behind
+    them and tends to re-run lookups to "check" itself.
+    """
+    if not reply.log:
+        return reply.text
+    return "[Actions run this turn]\n" + "\n".join(reply.log) + "\n\n" + reply.text
 
 
 def supports_tools(backend: Any) -> bool:
@@ -140,7 +155,7 @@ class Conductor:
             messages = self._history_messages() + [{"role": "user", "content": message}]
             reply = self._loop(messages, ConductorReply(text=""))
         if not reply.passed:
-            self._history.append((message, reply.text))
+            self._history.append((message, _history_text(reply)))
             self._history = self._history[-HISTORY_TURNS:]
         return reply
 
@@ -210,6 +225,12 @@ class Conductor:
     def _run(self, call: _Call, reply: ConductorReply) -> None:
         call.result = self.hub.run(call.name, call.args)
         reply.actions.append((call.name, call.result.ok))
+        excerpt = " ".join((call.result.text or "").split())
+        if len(excerpt) > HISTORY_RESULT_CHARS:
+            excerpt = excerpt[:HISTORY_RESULT_CHARS] + "…"
+        status = "ok" if call.result.ok else "failed"
+        line = f"- {call.name} ({status})"
+        reply.log.append(f"{line}: {excerpt}" if excerpt else line)
         if call.result.ok and call.result.text:
             reply.outputs.append(call.result.as_markdown())
         if call.result.output_path:

@@ -170,7 +170,29 @@ def test_history_carries_into_follow_ups() -> None:
     conductor.handle("thanks")
     first_turn = backend.seen[2]
     assert first_turn[0] == {"role": "user", "content": "anything in the queue?"}
-    assert first_turn[1] == {"role": "assistant", "content": "Empty."}
+    assert first_turn[1] == {
+        "role": "assistant",
+        "content": "[Actions run this turn]\n- review_queue (ok): review_queue result\n\nEmpty.",
+    }
+
+
+def test_history_without_actions_is_plain_text() -> None:
+    conductor, _, backend = _conductor([_text("Hi, what should I run?"), _text(PASS_TOKEN)])
+    conductor.handle("hello director")
+    conductor.handle("nothing yet")
+    assert backend.seen[1][1] == {"role": "assistant", "content": "Hi, what should I run?"}
+
+
+def test_history_log_truncates_long_results() -> None:
+    class _LongHub(_RecordingHub):
+        def run(self, name, args=None):
+            return ActionResult(True, "x" * 1000)
+
+    backend = _ScriptedBackend([_tools(("t1", "search_vault", {"query": "q"})), _text("Found.")])
+    conductor = Conductor(_LongHub(), backend)
+    conductor.handle("search for q")
+    remembered = conductor._history[0][1]
+    assert "x" * 300 + "…" in remembered and "x" * 301 not in remembered
 
 
 def test_stops_after_max_steps() -> None:
