@@ -185,6 +185,15 @@ def _make_handler(
         else (context.workspace_dir / ".journaler" / "pending-tasks.org").resolve()
     )
 
+    from engineering_hub.director.conductor import build_conductor, format_reply
+
+    conductor = (
+        build_conductor(model_context.settings, delegator=delegator)
+        if model_context is not None
+        else None
+    )
+    conductor_lock = threading.Lock()  # one conversation; requests take turns
+
     class Handler(BaseHTTPRequestHandler):
         def do_POST(self) -> None:
             if self.path == "/chat":
@@ -342,7 +351,24 @@ def _make_handler(
                         else "immediate"
                     ).lower()
 
-                    if engine.focus_is_active():
+                    if conductor is not None and not engine.focus_is_active():
+                        with conductor_lock:
+                            reply = conductor.handle(message)
+                        if not reply.passed:
+                            shown = format_reply(reply)
+                            engine.inject_turn(message, reply.text or shown)
+                            self._send_json({
+                                "response": shown,
+                                "elapsed_seconds": round(time.monotonic() - t0, 2),
+                                "director": True,
+                                "awaiting_confirmation": reply.awaiting_confirmation,
+                                "actions": [
+                                    {"name": name, "ok": ok} for name, ok in reply.actions
+                                ],
+                            })
+                            return
+
+                    if engine.focus_is_active() or conductor is not None:
                         routed = None
                     else:
                         routed = route_natural_language_task(

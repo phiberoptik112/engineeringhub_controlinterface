@@ -595,6 +595,29 @@ In the Journaler chat, a request the router sends to the weekly reviewer ("how w
 week?") now runs `weekly_review`, so the reviewer gets the assembled week instead of a
 one-line task.
 
+### Director mode: talk to the Hub
+
+Turn on `journaler.director_mode: true` and the Journaler chat (CLI, TUI and HTTP
+server) sends each message to the **conductor** (`director/conductor.py`), a thin agent
+that runs Hub actions for you:
+
+```text
+you> how did my week go? focus on the job search
+Director: I'd like to run
+- `weekly_review` (run): focus='job search'
+Go ahead? (yes / no, or tell me what to change)
+you> yes
+Director: <the review> … Saved to outputs/reviews/weekly-2026-W53.md
+```
+
+- `read` actions (queue, status, vault search, agent list) run straight away; `run` and
+  `write` actions wait for your yes. "no" cancels; any other reply goes back to the model.
+- Journaling and conversation that need no action pass through to the Journaler model,
+  which has your journal context.
+- Needs a backend that can call tools: `journaler.director_profile` (an `llm_profiles`
+  name) or the global `llm_provider` (Anthropic, Ollama, the MLX server). Without one,
+  chat keeps the classifier router. Edit the conductor's instructions in `prompts/director.txt`.
+
 ## Journaler: Ambient Listener
 
 The Journaler is a persistent daemon that runs a local ~32B model on Apple Silicon via MLX, continuously monitors your org-roam workspace, and provides ambient awareness of your projects.
