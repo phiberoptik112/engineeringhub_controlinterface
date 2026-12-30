@@ -777,11 +777,13 @@ def cmd_weekly_review(args: argparse.Namespace) -> int:
     from engineering_hub.orchestration.weekly_review_builder import WeeklyReviewBuilder
 
     builder = WeeklyReviewBuilder(settings)
-    context = builder.build_context(days=args.days, focus=args.focus)
     output_path = (
         Path(args.output).expanduser()
         if args.output
         else builder.default_output_path()
+    )
+    context = builder.build_context(
+        days=args.days, focus=args.focus, output_path=output_path
     )
 
     backend = create_backend(settings)

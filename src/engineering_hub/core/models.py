@@ -5,7 +5,7 @@ from typing import Any
 
 from pydantic import BaseModel, Field
 
-from engineering_hub.core.constants import AgentType, TaskStatus
+from engineering_hub.core.constants import AGENT_ALIASES, AgentType, TaskStatus
 
 
 class ParsedTask(BaseModel):
@@ -38,9 +38,13 @@ class ParsedTask(BaseModel):
 
     @property
     def agent_type(self) -> AgentType:
-        """Get the agent type enum, defaulting to research if unknown."""
+        """Get the agent type enum, resolving aliases (``@career`` → career-coach).
+
+        Defaults to research if the name is unknown.
+        """
+        name = self.agent.strip().lower()
         try:
-            return AgentType(self.agent)
+            return AgentType(AGENT_ALIASES.get(name, name))
         except ValueError:
             return AgentType.RESEARCH
 

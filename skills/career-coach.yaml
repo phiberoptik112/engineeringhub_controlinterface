@@ -30,6 +30,8 @@ description: |
   professional development planning. Adapts to technical, consulting, and hybrid roles.
   Produces decision frameworks, rewrite drafts, and negotiation scripts — never fabricates
   company-specific salary data; uses provided context or acknowledged benchmarks only.
+  Each run is given the vault's job-search hub note and recent journal mentions of the
+  search, so it builds on past applications, outreach and templates.
 
 when_to_use:
   - User asks for resume or CV review, edits, or tailoring to a specific role

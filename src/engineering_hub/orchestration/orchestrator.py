@@ -139,6 +139,7 @@ class Orchestrator:
             corpus_service=corpus_service,
             memory_service=self.memory_service,
             diagnostic_context_audit=self.settings.diagnostic_context_audit_prompt,
+            org_journal_dir=self.settings.org_journal_dir,
         )
         self._workers["__global__"] = self.agent_worker
 
@@ -191,6 +192,7 @@ class Orchestrator:
                 corpus_service=self._corpus_service,
                 memory_service=self.memory_service,
                 diagnostic_context_audit=self.settings.diagnostic_context_audit_prompt,
+                org_journal_dir=self.settings.org_journal_dir,
             )
             logger.info(
                 "Created worker for model '%s' (agent class: %s)",
