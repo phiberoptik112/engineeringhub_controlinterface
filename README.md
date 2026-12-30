@@ -574,6 +574,27 @@ Task status checkbox changes are not queued. A write is applied only when today'
 
 To run it unattended, add `*/15 * * * * engineering-hub director run` to cron, or a launchd agent with `StartInterval` 900. Use `ollama` as the provider for scheduled LLM jobs if the Journaler daemon already holds an MLX model, since each `director run` loads its own.
 
+### Hub actions
+
+Everything the Hub can do for you, in one registry (`director/actions.py`): the weekly
+review, any agent, overnight tasks, the review queue, director jobs and vault search.
+Each action has a schema and a risk level (`read`, `run` for model or job runs, `write`
+for changes to notes or the queue). The CLI and the Journaler chat call the same handlers,
+and the conversational director will drive them next.
+
+```bash
+engineering-hub action list
+engineering-hub action run weekly_review days=10 focus="job search"
+engineering-hub action run run_agent agent=career task="what should I follow up on?"
+engineering-hub action run queue_overnight_task agent=research task="compare compression drivers"
+engineering-hub action run review_queue
+engineering-hub action run accept_items item_ids=1a2b3c4d
+```
+
+In the Journaler chat, a request the router sends to the weekly reviewer ("how was my
+week?") now runs `weekly_review`, so the reviewer gets the assembled week instead of a
+one-line task.
+
 ## Journaler: Ambient Listener
 
 The Journaler is a persistent daemon that runs a local ~32B model on Apple Silicon via MLX, continuously monitors your org-roam workspace, and provides ambient awareness of your projects.

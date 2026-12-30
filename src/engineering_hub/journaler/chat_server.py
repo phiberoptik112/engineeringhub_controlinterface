@@ -47,7 +47,10 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from engineering_hub.config.loader import find_config_file
-from engineering_hub.journaler.chat_router import route_natural_language_task
+from engineering_hub.journaler.chat_router import (
+    hub_action_runner,
+    route_natural_language_task,
+)
 from engineering_hub.journaler.code_project_recovery import (
     CodeProjectRecovery,
     recover_unknown_code_project,
@@ -350,6 +353,11 @@ def _make_handler(
                             pending_tasks_file=resolved_pending,
                             run_agent_command=lambda cmd: run_agent_command(
                                 cmd, delegator, context, engine=engine
+                            ),
+                            run_action=(
+                                hub_action_runner(settings_obj, delegator)
+                                if settings_obj is not None
+                                else None
                             ),
                         )
                     if routed is not None:

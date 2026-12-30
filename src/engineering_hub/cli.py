@@ -3101,6 +3101,7 @@ def cmd_journaler(args: argparse.Namespace) -> int:
                     continue
                 try:
                     from engineering_hub.journaler.chat_router import (
+                        hub_action_runner,
                         route_natural_language_task,
                     )
 
@@ -3115,6 +3116,7 @@ def cmd_journaler(args: argparse.Namespace) -> int:
                             run_agent_command=lambda cmd: _run_interactive_agent_command(
                                 cmd, delegator, ctx, engine, console, settings
                             ),
+                            run_action=hub_action_runner(settings, delegator),
                         )
                     else:
                         routed_result = None
@@ -5088,6 +5090,76 @@ def cmd_horn(args: argparse.Namespace) -> int:
     return 1
 
 
+def _parse_action_args(pairs: list[str], raw_json: str | None) -> dict:
+    """``key=value`` pairs (and an optional JSON object) → action arguments.
+
+    Values that parse as JSON (numbers, true/false, lists) are used as such;
+    anything else is a string.  Repeating a key builds a list.
+    """
+    import json as _json
+
+    out: dict = {}
+    if raw_json:
+        loaded = _json.loads(raw_json)
+        if not isinstance(loaded, dict):
+            raise ValueError("--json must be a JSON object")
+        out.update(loaded)
+    for pair in pairs:
+        key, sep, value = pair.partition("=")
+        if not sep or not key:
+            raise ValueError(f"expected key=value, got {pair!r}")
+        try:
+            parsed = _json.loads(value)
+        except ValueError:
+            parsed = value
+        if key in out:
+            prev = out[key] if isinstance(out[key], list) else [out[key]]
+            out[key] = prev + (parsed if isinstance(parsed, list) else [parsed])
+        else:
+            out[key] = parsed
+    return out
+
+
+def cmd_action(args: argparse.Namespace) -> int:
+    """List or run Hub actions (the registry the director and chat use)."""
+    from engineering_hub.director.actions import HubActions
+
+    settings = _apply_cli_overrides(load_settings(args.config), args)
+    hub = HubActions(settings)
+    sub = getattr(args, "action_command", None) or "list"
+
+    if sub == "list":
+        for spec in hub.specs():
+            props = spec.parameters.get("properties", {})
+            required = set(spec.parameters.get("required", []))
+            params = " ".join(
+                (f"{name}=…" if name in required else f"[{name}=…]") for name in props
+            )
+            console.print(f"[bold]{spec.name}[/bold] [dim]({spec.risk})[/dim] {escape(params)}")
+            console.print(f"    {escape(spec.description)}", highlight=False)
+        return 0
+
+    try:
+        action_args = _parse_action_args(args.pairs or [], args.json)
+    except ValueError as exc:
+        console.print(f"[red]Error:[/red] {escape(str(exc))}")
+        return 2
+
+    spec = hub.get(args.name)
+    if spec is not None and spec.risk != "read":
+        _configure_director_gate(settings)
+    result = hub.run(args.name, action_args)
+    if not result.ok:
+        console.print(f"[red]Error:[/red] {escape(result.text)}")
+    elif result.format == "text":
+        console.print(escape(result.text), highlight=False)
+    else:
+        _print_chat_markdown(console, result.text)
+    if result.output_path:
+        console.print(f"[dim]Saved to {escape(str(result.output_path))}[/dim]")
+    return 0 if result.ok else 1
+
+
 def cmd_director(args: argparse.Namespace) -> int:
     """Scheduled vault jobs and the review queue for agent changes."""
     from engineering_hub.director import commands as dcmd
@@ -6118,6 +6190,18 @@ def main() -> int:
     search_p.add_argument("query", help="Search query")
     search_p.add_argument("--k", type=int, default=5, help="Max results")
 
+    # action command
+    action_parser = subparsers.add_parser(
+        "action",
+        help="List or run Hub actions (weekly review, agents, review queue, jobs, vault search)",
+    )
+    action_sub = action_parser.add_subparsers(dest="action_command")
+    action_sub.add_parser("list", help="Show every action, its risk level and arguments")
+    a_run = action_sub.add_parser("run", help="Run one action: action run NAME key=value ...")
+    a_run.add_argument("name", help="Action name (see: action list)")
+    a_run.add_argument("pairs", nargs="*", metavar="key=value", help="Action arguments")
+    a_run.add_argument("--json", default=None, help="Arguments as a JSON object")
+
     # director command
     director_parser = subparsers.add_parser(
         "director",
@@ -6258,6 +6342,7 @@ def main() -> int:
         "zettel": cmd_zettel,
         "vault": cmd_vault,
         "director": cmd_director,
+        "action": cmd_action,
         "route": cmd_route,
         "horn": cmd_horn,
         "memory": cmd_memory,
