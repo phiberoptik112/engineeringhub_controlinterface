@@ -667,7 +667,7 @@ django:
 
 anthropic:
   # api_key: "your-key-here"  # Or set ENGINEERING_HUB_ANTHROPIC_API_KEY
-  model: "claude-sonnet-4-5-20250929"
+  model: "claude-sonnet-5-6"
   max_tokens: 4096
 
 workspace:

@@ -29,7 +29,7 @@ class BackendConfig:
     ollama_top_p: float = 0.9
 
     # Anthropic-specific
-    anthropic_model: str = "claude-sonnet-4-5-20250929"
+    anthropic_model: str = "claude-sonnet-5-6"
 
 
 @dataclass
