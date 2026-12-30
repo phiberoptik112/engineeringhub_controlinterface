@@ -61,7 +61,7 @@ class Settings(BaseSettings):
         description="Anthropic API key for Claude",
     )
     anthropic_model: str = Field(
-        default="claude-sonnet-4-5-20250929",
+        default="claude-sonnet-5-6",
         description="Claude model to use",
     )
     max_tokens: int = Field(

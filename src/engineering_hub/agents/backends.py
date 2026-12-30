@@ -72,7 +72,7 @@ class LLMBackend(Protocol):
 class AnthropicBackend:
     """Wraps the Anthropic Messages API."""
 
-    def __init__(self, api_key: str, model: str = "claude-sonnet-4-5-20250929") -> None:
+    def __init__(self, api_key: str, model: str = "claude-sonnet-5-6") -> None:
         self._client = anthropic.Anthropic(api_key=api_key)
         self.model = model
 

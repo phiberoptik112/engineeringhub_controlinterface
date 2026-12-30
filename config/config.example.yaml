@@ -105,7 +105,7 @@ anthropic:
   api_key: ""
 
   # Claude model to use
-  model: "claude-sonnet-4-5-20250929"
+  model: "claude-sonnet-5-6"
 
   # Maximum tokens for responses
   max_tokens: 4000

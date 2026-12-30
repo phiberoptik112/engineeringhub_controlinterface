@@ -2537,7 +2537,7 @@ See [config/config.example.yaml](config/config.example.yaml) for all available o
 - `django.api_url` - Django consultingmanager API endpoint
 - `django.api_token` - API authentication token
 - `anthropic.api_key` - Anthropic API key for Claude (Orchestrator; Journaler `/agent --backend claude` also accepts optional `journaler.anthropic_api_key` first)
-- `anthropic.model` - Claude model to use (default: claude-sonnet-4-5-20250929)
+- `anthropic.model` - Claude model to use (default: claude-sonnet-5-6)
 - `workspace.dir` - Base workspace directory
 - `mlx.model_path` - HuggingFace model ID for local MLX inference
 - `ollama.host` - Ollama server URL (default: `http://localhost:11434`)

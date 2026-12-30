@@ -66,7 +66,7 @@ class AgentWorker:
     def from_anthropic(
         cls,
         api_key: str,
-        model: str = "claude-sonnet-4-5-20250929",
+        model: str = "claude-sonnet-5-6",
         prompts_dir: Path | None = None,
         output_dir: Path | None = None,
         max_tokens: int = 4096,
