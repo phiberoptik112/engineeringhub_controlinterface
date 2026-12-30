@@ -734,6 +734,16 @@ class Settings(BaseSettings):
         default="immediate",
         description='Journaler routing: "immediate" (default) or "propose" (DISPATCH confirm flow)',
     )
+    journaler_director_mode: bool = Field(
+        default=False,
+        description="Chat messages go to the conductor (director/conductor.py), which runs "
+        "Hub actions with tool calls and asks before model runs or note writes. Falls back to "
+        "the classifier router when the backend cannot call tools.",
+    )
+    journaler_director_profile: str | None = Field(
+        default=None,
+        description="llm_profiles name for the conductor's model (default: global llm_provider)",
+    )
     journaler_conversation_lookback_days: int = Field(
         default=7,
         ge=0,
@@ -1569,6 +1579,10 @@ class Settings(BaseSettings):
                 flat_config["journaler_default_task_mode"] = str(
                     j["default_task_mode"]
                 ).strip()
+            if j.get("director_mode") is not None:
+                flat_config["journaler_director_mode"] = bool(j["director_mode"])
+            if j.get("director_profile"):
+                flat_config["journaler_director_profile"] = str(j["director_profile"]).strip()
             if j.get("conversation_lookback_days") is not None:
                 flat_config["journaler_conversation_lookback_days"] = int(
                     j["conversation_lookback_days"]

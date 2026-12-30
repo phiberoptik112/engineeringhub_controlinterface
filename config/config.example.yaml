@@ -413,6 +413,14 @@ mlx_server:
 # journaler:
 #   enabled: true
 #
+#   # Director mode: talk to the Hub in plain language. Chat messages go to the
+#   # conductor, which runs Hub actions (weekly review, agents, review queue, jobs,
+#   # vault search) and asks before model runs or note writes. Needs a backend that
+#   # can call tools (Anthropic, Ollama, the MLX server); otherwise chat keeps the
+#   # classifier router. Prompt: prompts/director.txt
+#   director_mode: false
+#   director_profile: null          # optional llm_profiles name for the conductor
+#
 #   # HuggingFace model ID for the local MLX model.
 #   # Optional: if omitted, Journaler falls back to mlx.model_path then to a built-in default.
 #   # Pre-download before first use: engineering-hub journaler download

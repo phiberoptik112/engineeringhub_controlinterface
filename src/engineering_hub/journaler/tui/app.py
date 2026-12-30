@@ -71,6 +71,12 @@ class JournalerApp(App):
         self.settings = settings
         self.model_ctx = model_ctx
 
+        self._conductor = None
+        if settings is not None:
+            from engineering_hub.director.conductor import build_conductor
+
+            self._conductor = build_conductor(settings, delegator=delegator)
+
         self._load_tracker: LoadTracker | None = None
         if state_dir:
             from engineering_hub.journaler.tui.load_tracker import LoadTracker
@@ -218,7 +224,16 @@ class JournalerApp(App):
         activity_log = self.query_one(ActivityLog)
         with herdr_status.span("working", "responding", agent="journaler"):
             try:
-                response = self.engine.chat(message)
+                response = None
+                if self._conductor is not None and not self.engine.focus_is_active():
+                    from engineering_hub.director.conductor import format_reply
+
+                    reply = self._conductor.handle(message)
+                    if not reply.passed:
+                        response = format_reply(reply)
+                        self.engine.inject_turn(message, reply.text or response)
+                if response is None:
+                    response = self.engine.chat(message)
                 self.call_from_thread(chat_view.add_assistant_message, response)
                 self.call_from_thread(activity_log.log_chat_response, "ok", response)
             except Exception as e:

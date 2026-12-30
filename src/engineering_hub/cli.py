@@ -3013,6 +3013,15 @@ def cmd_journaler(args: argparse.Namespace) -> int:
                 engine._system_prompt = engine._system_prompt.rstrip() + "\n\n" + skills_text
             # Sync base_system_prompt so persona swaps preserve the skills block.
             engine.base_system_prompt = engine._system_prompt
+
+        from engineering_hub.director.conductor import build_conductor, format_reply
+
+        conductor = build_conductor(settings, delegator=delegator)
+        if conductor is not None:
+            console.print(
+                "[dim]Director mode: ask for reviews, agents and queue actions in plain "
+                "language.[/dim]"
+            )
             # Wire domain-shift detection to the loaded skills.
             from engineering_hub.journaler.context_manager import DomainShiftDetector
             skills_map = {s.name: s for s in delegator.list_skills()}
@@ -3105,8 +3114,26 @@ def cmd_journaler(args: argparse.Namespace) -> int:
                         route_natural_language_task,
                     )
 
+                    if conductor is not None and not engine.focus_is_active():
+                        reply = conductor.handle(user_input)
+                        if not reply.passed:
+                            shown = format_reply(reply)
+                            console.print("\n[bold]Director:[/bold]")
+                            _print_chat_markdown(console, shown)
+                            console.print()
+                            engine.inject_turn(user_input, reply.text or shown)
+                            console.print(
+                                _build_status_bar(
+                                    engine,
+                                    journaler_model_display_label(chat_model_ctx.spec),
+                                )
+                            )
+                            continue
+
                     mode = (settings.journaler_default_task_mode or "immediate").lower()
-                    if ctx is not None and not engine.focus_is_active():
+                    if conductor is not None:
+                        routed_result = None  # the conductor already found nothing to run
+                    elif ctx is not None and not engine.focus_is_active():
                         routed_result = route_natural_language_task(
                             user_input,
                             engine=engine,
