@@ -260,8 +260,8 @@ engineering-hub vault review consultant_manager --dry-run --prompt-out /tmp/prom
 
 ```bash
 # Before the event: write a stub with a future date, so `due` can nudge you afterwards
-engineering-hub vault postmortem new "Sesame call with Jesse" --date 2026-12-11 \
-    --org Sesame --keyword Jesse --quick
+engineering-hub vault postmortem new "Widget call with Jesse" --date 2026-12-11 \
+    --org Widget --keyword Jesse --quick
 # Kinds: interview (default), presentation, report, milestone, project, other
 engineering-hub vault postmortem new "Q4 report submission" --kind report --date 2026-12-20 \
     --link 20251119-sesame_interview_dsp_review
@@ -272,7 +272,7 @@ engineering-hub vault postmortem due --outcome-after-days 14   # exit code 3 whe
 
 # Backfill an old event: the LLM drafts a debrief from journal entries around the date.
 # Prep notes given with --prep are summarised by heading size (prep vs. what was asked).
-engineering-hub vault postmortem draft "Sesame loop" --date 2025-12-18 \
+engineering-hub vault postmortem draft "Widget loop" --date 2025-12-18 \
     --from 2025-11-15 --to 2026-01-05 --about sesame --about jesse \
     --prep 20251119-sesame_interview_dsp_review --dry-run --prompt-out /tmp/pm.txt
 
@@ -374,6 +374,28 @@ engineering-hub vault db --rebuild                       # drop and rebuild it
 
 The same API is available in Python as `engineering_hub.vault.access.VaultAccess` (pass `db_path=` to use the on-disk cache; without it the cache lives in memory).
 
+#### Discussions: `@discuss`
+
+Write a question in a journal or project note, on its own line:
+
+```org
+@discuss Widget: is the coupling loss worth measuring again?
+@discuss Widget (sam, nora): which model would you trust here?
+```
+
+Two or three personas (from `personas/`, or the ones you name) read the topic's home note, recent journal passages and the best keyword matches. Each answers on its own, then responds to the others, and a wrap-up lists agreements, disagreements, questions for you and next steps, with links to the passages cited. It also lists claims your notes don't back up. That check is made by the model too, so treat a discussion as opinions to test, not as findings.
+
+```bash
+engineering-hub vault discuss --dry-run   # what would run, and on which model
+engineering-hub vault discuss             # run now (the director also does this nightly)
+engineering-hub director accept 3f2a      # create discussions/<date>-<topic>_<key>.org
+```
+
+- **Reply** under `Your reply` in the note, or in a journal passage that links to it. The next run adds a round, again through the queue.
+- **Privacy:** with local labels on, a cloud model gets cleared passages only. If your question or reply is not cleared, that round runs on the local labelling model with the full notes. A new note made that way is tagged `private`, which keeps it from cloud models for good.
+- A question runs once. Editing it makes it a new question; `--redo` runs the ones you rejected. A round is about 6 to 8 model calls.
+- Agent-written sections and discussion notes are never read for `@discuss`, so agents can't start discussions.
+
 #### Local privacy labels: `vault label`
 
 One journal page can mix technical and personal text, which note-level tags can't separate. With local labels, a model on your machine marks each passage `cloud` or `private` and records its kind, topics and keywords. Cloud models then see only the cleared passages.
@@ -419,14 +441,14 @@ from engineering_hub.vault.writer import VaultWriter, VaultChangeSet
 w = VaultWriter(vault_root, actor="librarian")
 w.create_node("Open Loops", "Design notes.", folder="projects", aliases=["loops"])
 w.append_under("journal/2026-12-22.org", "Agent summary", "Linked 3 topics.", parent="Today's Notes")
-w.add_link("journal/2026-12-22.org", "Sesame", "2e4d2c11-...")
+w.add_link("journal/2026-12-22.org", "Widget", "2e4d2c11-...")
 
 # Propose instead of write: a branch in a temporary worktree, committed with an
 # "Agent:" trailer, re-checked as a whole, optionally pushed with a PR opened.
 cs = VaultChangeSet(vault_root, "agent/links-dec-22", actor="librarian",
                     message="Add links to Dec 22", push=True, open_pr=True)
 with cs as w:
-    w.add_link("journal/2026-12-22.org", "Sesame", "2e4d2c11-...")
+    w.add_link("journal/2026-12-22.org", "Widget", "2e4d2c11-...")
 print(cs.result.pr_url)
 ```
 
@@ -558,7 +580,7 @@ engineeringhub_controlinterface/
 
 ## Director: Schedule and Review Queue
 
-The director runs the vault jobs on a schedule and holds agent writes to your journal in a review queue until you accept them. It never edits a note you wrote: accepted writes only append to, or replace, a section the agent owns in today's journal.
+The director runs the vault jobs on a schedule and holds agent writes to your journal in a review queue until you accept them. It never rewrites your text: accepted writes append to, or replace, a section the agent owns in today's journal, create a discussion note, or add a round to the end of one.
 
 ```bash
 engineering-hub director status                 # jobs, last and next run, queue counts
@@ -578,13 +600,15 @@ Default jobs (override with `director.jobs`, see `config/config.example.yaml`):
 
 | Job | When | Output |
 |-----|------|--------|
+| `vault-label` | daily 01:00 | privacy labels for new passages, when `llm_privacy.local_labels` is on |
+| `discuss` | daily 01:30 | up to 2 `@discuss` rounds, each one queue item |
 | `librarian` | daily 06:30 | `outputs/librarian/`, one queue report per new journal topic with back-references |
 | `vault-health` | daily 07:00 | `outputs/director/vault-health-DATE.{md,json}` and a snapshot |
 | `postmortem-due` | daily 08:00 | `outputs/director/postmortems-due-DATE.md` when something is due |
 | `note-review` | daily 02:00 | one note per run to `outputs/note-reviews/`, newest first, each note at most once in 30 days |
 | `postmortem-patterns` | weekly, Sunday 03:00 | `outputs/postmortem-reviews/` |
 
-A slot missed while the laptop sleeps runs on the next tick. Each job's output is queued as a report, so `director queue` is the one place to see what came in. `note-review`, `postmortem-patterns` and `librarian` need the LLM (`librarian` runs without it with `use_model: false`); they are skipped (and say so) when no backend is configured.
+A slot missed while the laptop sleeps runs on the next tick. Each job's output is queued as a report, so `director queue` is the one place to see what came in. `note-review`, `postmortem-patterns`, `discuss` and `librarian` need the LLM (`librarian` runs without it with `use_model: false`); they are skipped (and say so) when no backend is configured.
 
 What goes through the queue when `director.queue_journal_writes` is on (the default):
 

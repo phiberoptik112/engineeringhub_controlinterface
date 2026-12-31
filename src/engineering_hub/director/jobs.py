@@ -1,8 +1,9 @@
 """Scheduled jobs the director runs over the vault, and when they are due.
 
 Jobs: ``vault-health``, ``note-review``, ``postmortem-due``,
-``postmortem-patterns`` and ``librarian`` (back-references for the newest
-journal topics).
+``postmortem-patterns``, ``librarian`` (back-references for the newest journal
+topics), ``vault-label`` (local privacy labels) and ``discuss`` (``@discuss``
+questions and your replies to them).
 
 A job is one of the existing read-only vault commands run on a timer.  Each
 run writes its usual output file outside your notes and drops a ``report``
@@ -37,12 +38,24 @@ logger = logging.getLogger(__name__)
 
 Printer = Callable[[str], None]
 
-JOB_KINDS = ("vault-health", "note-review", "postmortem-due", "postmortem-patterns", "librarian")
-LLM_JOB_KINDS = ("note-review", "postmortem-patterns", "librarian")
+JOB_KINDS = (
+    "vault-health",
+    "note-review",
+    "postmortem-due",
+    "postmortem-patterns",
+    "librarian",
+    "vault-label",
+    "discuss",
+)
+# ``vault-label`` is not here: it only ever uses the labelling model on this machine.
+LLM_JOB_KINDS = ("note-review", "postmortem-patterns", "librarian", "discuss")
 WEEKDAYS = ("mon", "tue", "wed", "thu", "fri", "sat", "sun")
 _HOURS_RE = re.compile(r"^\s*(\d+(?:\.\d+)?)\s*h(?:ours?)?\s*$", re.IGNORECASE)
 
 DEFAULT_JOBS: list[dict[str, Any]] = [
+    # First, so the jobs after it in the same run see up-to-date labels.
+    {"name": "vault-label", "job": "vault-label", "every": "daily", "at": "01:00"},
+    {"name": "discuss", "job": "discuss", "every": "daily", "at": "01:30", "per_run": 2},
     {
         "name": "librarian",
         "job": "librarian",
@@ -528,6 +541,54 @@ def run_librarian_job(spec: JobSpec, ctx: JobContext) -> JobResult:
     return JobResult(True, f"{len(reports)} topic brief(s) with back-references", reports)
 
 
+def run_vault_label_job(spec: JobSpec, ctx: JobContext) -> JobResult:
+    """Label new passages with the local model.  Nothing to do when labels are off."""
+    from engineering_hub.vault.cloud_view import _load_settings, labels_on, refresh_labels
+
+    settings = _load_settings()
+    if settings is None or not labels_on(settings):
+        return JobResult(True, "local labels are off")
+    if ctx.dry_run:
+        return JobResult(True, "would label new passages")
+    ok, summary = refresh_labels(settings, ctx.roam_dir)
+    return JobResult(ok, summary)
+
+
+def run_discuss_job(spec: JobSpec, ctx: JobContext) -> JobResult:
+    """Run ``@discuss`` questions and replies; each round is one queue item.
+
+    Options: ``per_run`` (2), ``max_context_tokens`` (8000),
+    ``response_tokens`` (4000), ``personas_dir``.
+    """
+    from engineering_hub.vault import discuss
+    from engineering_hub.vault.cloud_view import _load_settings, labels_on, refresh_labels
+
+    settings = _load_settings()
+    if settings is not None and labels_on(settings) and not ctx.dry_run:
+        refresh_labels(settings, ctx.roam_dir)  # on failure new text stays withheld
+    local_factory, local_label = discuss.local_model(settings)
+    folder = spec.options.get("personas_dir") or getattr(settings, "journaler_personas_dir", None)
+    lines: list[str] = []
+    result = discuss.run_discuss(
+        ctx.roam_dir,
+        state_dir=ctx.state_dir,
+        personas=discuss.load_discussion_personas(Path(folder).expanduser() if folder else None),
+        backend_factory=ctx.backend_factory,
+        local_factory=local_factory,
+        model_label=ctx.model_label,
+        local_label=local_label,
+        limit=int(spec.options.get("per_run", discuss.DEFAULT_LIMIT)),
+        dry_run=ctx.dry_run,
+        max_context_tokens=int(
+            spec.options.get("max_context_tokens", discuss.DEFAULT_MAX_CONTEXT_TOKENS)
+        ),
+        response_tokens=int(spec.options.get("response_tokens", discuss.DEFAULT_RESPONSE_TOKENS)),
+        now=ctx.now,
+        out=lines.append,
+    )
+    return JobResult(not result.failed, "; ".join(lines) or "nothing to do", result.items)
+
+
 def _head(path: Path, chars: int = 4000) -> str:
     try:
         return path.read_text(encoding="utf-8")[:chars]
@@ -541,6 +602,8 @@ RUNNERS: dict[str, Callable[[JobSpec, JobContext], JobResult]] = {
     "postmortem-due": run_postmortem_due_job,
     "postmortem-patterns": run_postmortem_patterns_job,
     "librarian": run_librarian_job,
+    "vault-label": run_vault_label_job,
+    "discuss": run_discuss_job,
 }
 
 

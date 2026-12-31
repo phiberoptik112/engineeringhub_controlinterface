@@ -21,7 +21,14 @@ import os
 import time
 from pathlib import Path
 
-from engineering_hub.director.queue import KIND_APPEND, KIND_UPSERT, ReviewItem
+from engineering_hub.director.queue import (
+    KIND_APPEND,
+    KIND_NOTE_APPEND,
+    KIND_NOTE_CREATE,
+    KIND_UPSERT,
+    NOTE_KINDS,
+    ReviewItem,
+)
 from engineering_hub.journaler.org_writer import (
     append_under_heading_text,
     ensure_journal_file,
@@ -62,7 +69,42 @@ def preview(item: ReviewItem) -> str:
         return f"Replace the body of '* {item.heading}' with:\n\n{item.text.strip()}\n"
     if item.kind == KIND_APPEND:
         return f"Append under '* {item.heading}':\n\n{item.text.strip()}\n"
+    if item.kind == KIND_NOTE_CREATE:
+        return f"Create this note:\n\n{item.text.strip()}\n"
+    if item.kind == KIND_NOTE_APPEND:
+        return f"Add to the end of the note:\n\n{item.text.strip()}\n"
     return item.text
+
+
+def _note_text(item: ReviewItem, path: Path, before: str | None) -> tuple[str | None, str]:
+    """The note's new text once the vault policy accepts it, else ``(None, why)``."""
+    from engineering_hub.vault.policy import PolicyViolation
+    from engineering_hub.vault.writer import VaultWriter
+
+    text = item.text.strip("\n") + "\n"
+    if before is not None:
+        text = before.rstrip("\n") + "\n\n" + text
+    try:
+        writer = VaultWriter(Path(item.vault_root), actor=item.source, dry_run=True)
+        writer.write_text(path, text)
+    except (PolicyViolation, ValueError, OSError) as exc:
+        return None, f"Not allowed by the vault rules: {exc}"
+    return text, ""
+
+
+def _create_note(item: ReviewItem, path: Path) -> tuple[bool, str]:
+    text, why = _note_text(item, path, None)
+    if text is None:
+        return False, why
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with path.open("x", encoding="utf-8") as fh:  # never over an existing note
+            fh.write(text)
+    except FileExistsError:
+        return False, f"{path.name} already exists"
+    except OSError as exc:
+        return False, f"Could not write {path.name}: {exc}"
+    return True, f"Created {path.name} (regenerate INDEX.md to list it)"
 
 
 def apply_item(
@@ -75,11 +117,15 @@ def apply_item(
 
     ``force`` skips the Emacs-marker and quiet checks (never the compare check).
     """
-    if item.kind not in (KIND_APPEND, KIND_UPSERT):
-        return False, f"Item {item.id} is a {item.kind}, not a journal write"
+    if item.kind not in (KIND_APPEND, KIND_UPSERT, *NOTE_KINDS):
+        return False, f"Item {item.id} is a {item.kind}, not a write"
     if not item.target:
         return False, f"Item {item.id} has no target file"
     path = Path(item.target).expanduser()
+    if item.kind in NOTE_KINDS and not item.vault_root:
+        return False, f"Item {item.id} does not say which vault it belongs to"
+    if item.kind == KIND_NOTE_CREATE:
+        return _create_note(item, path)
 
     if not path.exists():
         if item.create_journal:
@@ -100,6 +146,11 @@ def apply_item(
 
     if item.kind == KIND_UPSERT:
         new_raw, _ = upsert_section_text(raw, item.heading, item.text)
+    elif item.kind == KIND_NOTE_APPEND:
+        new_note, why = _note_text(item, path, raw)
+        if new_note is None:
+            return False, why
+        new_raw = new_note
     else:
         maybe = append_under_heading_text(raw, item.heading, item.text)
         if maybe is None:  # pragma: no cover - create_heading_if_missing is True
@@ -122,5 +173,7 @@ def apply_item(
         tmp.unlink(missing_ok=True)
         return False, f"Could not write {path.name}: {exc}"
 
+    if item.kind == KIND_NOTE_APPEND:
+        return True, f"Added to {path.name}"
     verb = "Updated" if item.kind == KIND_UPSERT else "Appended to"
     return True, f"{verb} '* {item.heading}' in {path.name}"
