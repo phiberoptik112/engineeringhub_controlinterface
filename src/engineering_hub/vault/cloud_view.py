@@ -38,7 +38,12 @@ class CloudView:
         self.cleared = frozenset(cleared)
 
     def note(self, note: OrgNote) -> OrgNote | None:
-        """*note* with uncleared text blanked, or None if nothing is cleared."""
+        """*note* with uncleared text blanked, or None if nothing is cleared.
+
+        A note tagged ``private`` is never shown, whatever its labels say.
+        """
+        if "private" in (t.lower() for t in note.tags):
+            return None
         kept: set[int] = set()
         for c in chunk_note(note):
             if passage_hash(note.display_title, c.heading, c.text) in self.cleared:
@@ -160,3 +165,35 @@ def backend_is_local(backend: Any) -> bool:
 def view_for_backend(backend: Any) -> CloudView | None:
     """The view *backend* must use, or None if it is local or labels are off."""
     return None if backend_is_local(backend) else active_view()
+
+
+def refresh_labels(settings: Any, roam_dir: Path, db: Path | None = None) -> tuple[bool, str]:
+    """Label new and edited passages with the local model: ``(ok, what happened)``.
+
+    A failure leaves those passages unlabelled, so they stay withheld.
+    """
+    from engineering_hub.llm.profiles import PrivacyRules
+    from engineering_hub.mcp.vault import vault_db_path
+    from engineering_hub.vault.access import VaultAccess
+    from engineering_hub.vault.sensitivity import LabelerUnavailable, LocalLabeler
+
+    try:
+        labeler = LocalLabeler(settings.llm_label_model, settings.llm_label_url)
+    except NotLocalError as exc:
+        return False, str(exc)
+    access = VaultAccess(
+        roam_dir,
+        privacy=PrivacyRules(
+            tags=list(getattr(settings, "llm_private_tags", None) or []),
+            dirs=list(getattr(settings, "llm_private_dirs", None) or []),
+        ),
+        db_path=db or vault_db_path(settings),
+        include_private=True,
+    )
+    access.sync()
+    try:
+        done = access.store.label_pending(labeler)
+    except LabelerUnavailable as exc:
+        left = access.store.label_counts(labeler.key).get("unlabelled", 0)
+        return False, f"{exc}; {left} passages not labelled yet (withheld)"
+    return True, f"{done} new passage(s) labelled"

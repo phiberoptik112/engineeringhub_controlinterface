@@ -4558,6 +4558,9 @@ def cmd_vault(args: argparse.Namespace) -> int:
     if sub == "librarian":
         return _cmd_vault_librarian(args, settings, roam_dir, _out)
 
+    if sub == "discuss":
+        return _cmd_vault_discuss(args, settings, roam_dir, _out)
+
     if sub == "eval":
         return _cmd_vault_eval(args, settings, roam_dir, _out)
 
@@ -4592,7 +4595,8 @@ def cmd_vault(args: argparse.Namespace) -> int:
 
     console.print(
         "[yellow]Usage:[/yellow] engineering-hub vault "
-        "{health|review|postmortem|links|librarian|eval|usage|export-index|db|search|embed|label|check}"
+        "{health|review|postmortem|links|librarian|discuss|eval|usage|export-index|db|search|embed|"
+        "label|check}"
     )
     return 1
 
@@ -4930,6 +4934,42 @@ def _cmd_vault_librarian(args: argparse.Namespace, settings, roam_dir: Path, _ou
         digest_dir=None if args.no_digest or args.topic else settings.journaler_state_dir,
         out=_out,
     )
+
+
+def _cmd_vault_discuss(args: argparse.Namespace, settings, roam_dir: Path, _out) -> int:
+    """``vault discuss``: run ``@discuss`` questions now; results go to the review queue."""
+    from engineering_hub.director.queue import ReviewQueue
+    from engineering_hub.vault import discuss
+    from engineering_hub.vault.cloud_view import labels_on, refresh_labels
+
+    backend_factory, model_label, err = _vault_backend(args, settings)
+    if err:
+        return err
+    if labels_on(settings) and not args.dry_run:
+        ok, what = refresh_labels(settings, roam_dir)
+        _out(f"Labels: {what}")
+    local_factory, local_label = discuss.local_model(settings)
+    result = discuss.run_discuss(
+        roam_dir,
+        state_dir=settings.journaler_state_dir,
+        personas=discuss.load_discussion_personas(settings.journaler_personas_dir),
+        backend_factory=backend_factory,
+        local_factory=local_factory,
+        model_label=model_label,
+        local_label=local_label,
+        limit=args.limit,
+        redo=args.redo,
+        dry_run=args.dry_run,
+        max_context_tokens=args.max_context_tokens,
+        response_tokens=args.response_tokens,
+        out=_out,
+    )
+    queue = ReviewQueue.for_state_dir(settings.journaler_state_dir)
+    for item in result.items:
+        queued = queue.add(item)
+        short = queued.id[:8]
+        _out(f"Queued {short}: read it with `engineering-hub director show {short}`")
+    return 1 if result.failed else 0
 
 
 def _cmd_vault_links(args: argparse.Namespace, settings, roam_dir: Path, _out) -> int:
@@ -6090,7 +6130,26 @@ def main() -> int:
     )
 
     _model_help = "Model profile from llm_profiles (e.g. deepseek-cloud); default: llm_provider"
-    for _p in (vault_review, links_suggest, vault_lib):
+    vault_discuss = vault_sub.add_parser(
+        "discuss",
+        help="Run `@discuss <topic>: <question>` lines and your replies (into the review queue)",
+    )
+    vault_discuss.add_argument(
+        "--roam-dir", default=None, help="Org-roam root (default: parent of org_journal_dir)"
+    )
+    vault_discuss.add_argument(
+        "--limit", type=int, default=2, help="Rounds to run at most (default 2)"
+    )
+    vault_discuss.add_argument(
+        "--redo", action="store_true", help="Also run questions whose discussion you rejected"
+    )
+    vault_discuss.add_argument(
+        "--dry-run", action="store_true", help="List what would run and where; no model call"
+    )
+    vault_discuss.add_argument("--max-context-tokens", type=int, default=8_000)
+    vault_discuss.add_argument("--response-tokens", type=int, default=4_000)
+
+    for _p in (vault_review, links_suggest, vault_lib, vault_discuss):
         _p.add_argument("--model", default=None, help=_model_help)
 
     vault_eval = vault_sub.add_parser(

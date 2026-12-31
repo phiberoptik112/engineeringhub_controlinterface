@@ -125,8 +125,8 @@ def parse_label(answer: str) -> PassageLabel:
     )
 
 
-class LocalLabeler:
-    """Labels passages with a model behind a local OpenAI-compatible server."""
+class LocalModel:
+    """A model behind an OpenAI-compatible server on this machine, and nowhere else."""
 
     def __init__(
         self,
@@ -142,22 +142,15 @@ class LocalLabeler:
         # redirect: either could carry a passage off this machine.
         self._session.trust_env = False
 
-    @property
-    def key(self) -> str:
-        """Identifies labels made by this model and these rules."""
-        return f"{self.model}#v{LABEL_VERSION}"
-
-    def label(self, title: str, heading: str, text: str) -> PassageLabel:
-        body = text[:MAX_PASSAGE_CHARS]
-        user = f"Note: {title}\nHeading: {heading or '(none)'}\n<passage>\n{body}\n</passage>"
+    def complete(self, system: str, user_message: str, max_tokens: int) -> str:
         payload = {
             "model": self.model,
             "messages": [
-                {"role": "system", "content": SYSTEM_PROMPT},
-                {"role": "user", "content": user},
+                {"role": "system", "content": system},
+                {"role": "user", "content": user_message},
             ],
             "temperature": 0.0,
-            "max_tokens": 300,
+            "max_tokens": max_tokens,
             "chat_template_kwargs": {"enable_thinking": False},
         }
         try:
@@ -169,9 +162,23 @@ class LocalLabeler:
             )
             if r.status_code != 200:
                 raise LabelerUnavailable(f"local model server answered {r.status_code}")
-            answer = r.json()["choices"][0]["message"].get("content") or ""
+            return r.json()["choices"][0]["message"].get("content") or ""
         except (requests.RequestException, ValueError, KeyError, IndexError) as exc:
             raise LabelerUnavailable(f"local model server: {type(exc).__name__}") from exc
+
+
+class LocalLabeler(LocalModel):
+    """Labels passages with a local model."""
+
+    @property
+    def key(self) -> str:
+        """Identifies labels made by this model and these rules."""
+        return f"{self.model}#v{LABEL_VERSION}"
+
+    def label(self, title: str, heading: str, text: str) -> PassageLabel:
+        body = text[:MAX_PASSAGE_CHARS]
+        user = f"Note: {title}\nHeading: {heading or '(none)'}\n<passage>\n{body}\n</passage>"
+        answer = self.complete(SYSTEM_PROMPT, user, 300)
         label = parse_label(answer)
         if len(text) > MAX_PASSAGE_CHARS and label.cloud_ok:
             # The model did not see all of it.

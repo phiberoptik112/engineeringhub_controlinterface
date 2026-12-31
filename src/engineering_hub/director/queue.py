@@ -1,10 +1,13 @@
 """One review queue for everything agents want to put in front of you.
 
-Two kinds of item live here:
+Three kinds of item live here:
 
 - **Journal writes** (``journal_append`` / ``journal_upsert``): text an agent
   wants to add to an org file, usually today's daily journal.  Nothing touches
   the file until you accept the item; see :mod:`engineering_hub.director.apply`.
+- **Note writes** (``note_create`` / ``note_append``): a new vault note, or text
+  for the end of one (``@discuss`` discussions), checked against the vault's
+  editing rules when you accept it.
 - **Reports** (``report``): files a scheduled job wrote outside your notes
   (a health snapshot, a note review, a post-mortem pattern report).  Accepting
   one just marks it read.
@@ -31,7 +34,10 @@ from typing import Any
 KIND_APPEND = "journal_append"
 KIND_UPSERT = "journal_upsert"
 KIND_REPORT = "report"
-KINDS = (KIND_APPEND, KIND_UPSERT, KIND_REPORT)
+KIND_NOTE_CREATE = "note_create"
+KIND_NOTE_APPEND = "note_append"
+NOTE_KINDS = (KIND_NOTE_CREATE, KIND_NOTE_APPEND)
+KINDS = (KIND_APPEND, KIND_UPSERT, *NOTE_KINDS, KIND_REPORT)
 
 PENDING = "pending"
 ACCEPTED = "accepted"
@@ -53,6 +59,7 @@ class ReviewItem:
     target: str = ""  # absolute path of the org file (journal kinds) or report file
     heading: str = ""  # top-level heading the text goes under (journal kinds)
     text: str = ""  # text to append / section body to upsert / report excerpt
+    vault_root: str = ""  # the vault *target* is in (note kinds)
     create_journal: bool = False  # create a minimal daily journal at *target* if missing
     auto_apply: bool = False  # already approved; apply as soon as the file is free
     id: str = field(default_factory=lambda: uuid.uuid4().hex[:12])

@@ -287,6 +287,8 @@ director:
   tick_minutes: 5         # loop interval for `director start`
   # Omit `jobs` to use the defaults shown here.
   # jobs:
+  #   - {name: vault-label, job: vault-label, every: daily, at: "01:00"}   # needs llm_privacy.local_labels
+  #   - {name: discuss, job: discuss, every: daily, at: "01:30", per_run: 2}
   #   - {name: librarian, job: librarian, every: daily, at: "06:30", days: 2, topics_per_run: 5,
   #      passages: 8, max_context_tokens: 8000}   # add use_model: false for keyword matches only
   #   - {name: vault-health, job: vault-health, every: daily, at: "07:00"}
