@@ -13,6 +13,7 @@ import re
 from pathlib import Path
 
 from engineering_hub.notes.weekly_reader import OrgJournalReader
+from engineering_hub.vault.cloud_view import CloudView
 from engineering_hub.vault.topic_hubs import (
     TopicHub,
     read_topic_hubs,
@@ -50,8 +51,12 @@ def career_hubs(hubs: list[TopicHub]) -> list[TopicHub]:
     return out
 
 
-def _hub_excerpt(path: Path, max_chars: int) -> str:
+def _hub_excerpt(
+    path: Path, max_chars: int, view: CloudView | None = None, root: Path | None = None
+) -> str:
     text = path.read_text(encoding="utf-8", errors="replace")
+    if view is not None:
+        text = view.text(path, root or path.parent, text)
     text = _KEYWORDS.sub("", _PROPERTIES.sub("", text)).strip()
     if len(text) > max_chars:
         text = text[:max_chars].rstrip() + "\n[…truncated; latest entries are at the top]"
@@ -59,10 +64,13 @@ def _hub_excerpt(path: Path, max_chars: int) -> str:
 
 
 def journal_career_passages(
-    journal_dir: Path, days: int = DEFAULT_LOOKBACK_DAYS, max_chars: int = JOURNAL_MAX_CHARS
+    journal_dir: Path,
+    days: int = DEFAULT_LOOKBACK_DAYS,
+    max_chars: int = JOURNAL_MAX_CHARS,
+    view: CloudView | None = None,
 ) -> list[str]:
     """Career paragraphs from the last *days* journals, newest first."""
-    reader = OrgJournalReader(journal_dir)
+    reader = OrgJournalReader(journal_dir, view=view)
     passages: list[str] = []
     used = 0
     for entry in reversed(reader.collect_week(days=days)):
@@ -85,8 +93,15 @@ def journal_career_passages(
     return passages
 
 
-def build_career_context(journal_dir: Path | None, days: int = DEFAULT_LOOKBACK_DAYS) -> str:
-    """Markdown block for the career-coach user message; empty if nothing found."""
+def build_career_context(
+    journal_dir: Path | None,
+    days: int = DEFAULT_LOOKBACK_DAYS,
+    view: CloudView | None = None,
+) -> str:
+    """Markdown block for the career-coach user message; empty if nothing found.
+
+    *view* limits it to passages cleared for a cloud model.
+    """
     if journal_dir is None:
         return ""
     journal_dir = Path(journal_dir).expanduser()
@@ -101,7 +116,7 @@ def build_career_context(journal_dir: Path | None, days: int = DEFAULT_LOOKBACK_
             parts += [
                 f"### Hub note: {hub.node} (`{path.relative_to(vault_root)}`)",
                 "",
-                _hub_excerpt(path, HUB_MAX_CHARS),
+                _hub_excerpt(path, HUB_MAX_CHARS, view, vault_root),
                 "",
             ]
     except Exception as exc:  # context is best-effort; never block the task
@@ -109,7 +124,7 @@ def build_career_context(journal_dir: Path | None, days: int = DEFAULT_LOOKBACK_
 
     try:
         if journal_dir.is_dir():
-            passages = journal_career_passages(journal_dir, days=days)
+            passages = journal_career_passages(journal_dir, days=days, view=view)
             if passages:
                 heading = f"### Journal mentions (last {days} days, newest first)"
                 parts += [heading, "", *passages, ""]

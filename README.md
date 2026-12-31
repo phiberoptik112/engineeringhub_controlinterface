@@ -374,6 +374,28 @@ engineering-hub vault db --rebuild                       # drop and rebuild it
 
 The same API is available in Python as `engineering_hub.vault.access.VaultAccess` (pass `db_path=` to use the on-disk cache; without it the cache lives in memory).
 
+#### Local privacy labels: `vault label`
+
+One journal page can mix technical and personal text, which note-level tags can't separate. With local labels, a model on your machine marks each passage `cloud` or `private` and records its kind, topics and keywords. Cloud models then see only the cleared passages.
+
+```bash
+engineering-hub vault label            # label new or edited passages (resumable)
+engineering-hub vault label --status   # counts only
+engineering-hub vault label --topics   # topics found, private ones included
+```
+
+```yaml
+llm_privacy:
+  local_labels: true                                  # enforce; default false
+  label_model: "mlx-community/Qwen3.6-35B-A3B-4bit"
+  label_url: "http://127.0.0.1:8081/v1"               # must be this machine
+```
+
+- **Fails closed:** mixed, unsure, edited and unlabelled passages are withheld, and a note with nothing cleared is hidden, title included. Run `vault label` before turning it on, and again after writing.
+- **Covers:** `search_vault` and the `vault_` MCP tools (for every caller, local agents included), and for cloud models the weekly review, the career coach, the director's note jobs and unattended delegation.
+- **Does not cover:** agent memory and earlier outputs, the previous review's Topic Ledger, or files you `/load` and then hand to a cloud agent.
+- Labels live in `vault.db`. Deleting that file means labelling again; until then everything is withheld. Labels are a model's judgement, so check a sample before relying on them.
+
 #### Writing to the vault: Writer, policy and `vault check`
 
 Agents change notes only through `engineering_hub.vault.writer.VaultWriter`. Every edit is checked against the vault's rules (`engineering_hub.vault.policy`, taken from the vault's `CLAUDE.md`) before anything touches disk; a violation raises `PolicyViolation` and nothing is written. Writes are atomic, and `dry_run=True` returns the diff instead.
@@ -441,7 +463,7 @@ engineering-hub vault usage                 # this month's calls, tokens and cos
 
 In `director.jobs`, add `model: deepseek-cloud` to a job; the profile's `max_input_tokens` and `response_tokens` become that job's budgets unless the job sets its own.
 
-- **Privacy:** a profile is a cloud one when its tag ends in `cloud`, its provider is `anthropic`, it is `provider: openai` with a host other than localhost, or it sets `cloud: true`. Notes with a tag in `llm_privacy.private_tags` (default `private`) or under `llm_privacy.private_dirs` are left out of everything sent to a cloud profile: they are never picked, never quoted as context, and naming one gives an error that suggests a local profile. Local profiles and the global provider see the whole vault, as before.
+- **Privacy:** a profile is a cloud one when its tag ends in `cloud`, its provider is `anthropic`, it is `provider: openai` with a host other than localhost, or it sets `cloud: true`. Notes with a tag in `llm_privacy.private_tags` (default `private`) or under `llm_privacy.private_dirs` are left out of everything sent to a cloud profile: they are never picked, never quoted as context, and naming one gives an error that suggests a local profile. Local profiles and the global provider see the whole vault, unless `llm_privacy.local_labels` is on, which also limits a cloud global provider.
 - **Spend:** every profile call is logged to `.journaler/llm_usage.jsonl` with tokens (from Ollama's counts, or estimated) and the cost from `price_in_per_m` / `price_out_per_m`. With `monthly_cap_usd`, calls stop once the month's spend reaches the cap.
 - **Fallback:** with `fallback: qwen-local`, an error or the cap sends the call to that profile instead. A local profile never falls back to a cloud one.
 - **Eval:** `vault eval` reviews the same notes with each model from the same context and writes `outputs/model-evals/eval-*.org` with the answers labelled A, B… in a shuffled order, plus a folded key with parse rate, kept and dropped suggestions, time, tokens and cost. Private notes are reviewed by local models only.

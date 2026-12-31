@@ -4,6 +4,10 @@ import re
 from dataclasses import dataclass, field
 from datetime import date, timedelta
 from pathlib import Path
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from engineering_hub.vault.cloud_view import CloudView
 
 
 # Matches the top-level :PROPERTIES: ... :END: block at the start of a file
@@ -46,8 +50,10 @@ class OrgDayEntry:
 class OrgJournalReader:
     """Reads org-roam daily journal files from a directory for weekly review."""
 
-    def __init__(self, journal_dir: Path) -> None:
+    def __init__(self, journal_dir: Path, view: "CloudView | None" = None) -> None:
         self.journal_dir = journal_dir
+        # Set when the text is going to a cloud model: only cleared passages stay.
+        self.view = view
 
     def collect_week(self, days: int = 7) -> list[OrgDayEntry]:
         """Return parsed entries for the last *days* days (most recent last).
@@ -102,6 +108,8 @@ class OrgJournalReader:
     def _parse_file(self, path: Path, day: date) -> OrgDayEntry:
         """Parse a single .org journal file into an OrgDayEntry."""
         raw = path.read_text(encoding="utf-8")
+        if self.view is not None:
+            raw = self.view.text(path, self.journal_dir.parent, raw)
 
         # Strip :PROPERTIES: ... :END: block
         raw = _PROPERTIES_BLOCK.sub("", raw, count=1)

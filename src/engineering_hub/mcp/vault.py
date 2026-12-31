@@ -16,6 +16,9 @@ The vault root is the parent of ``org_journal_dir`` (the same default the
 ``<workspace>/.journaler/vault.db`` (``ENGINEERING_HUB_VAULT_DB`` overrides it);
 deleting it is safe, it is rebuilt on the next call.
 
+With ``llm_privacy.local_labels: true`` only passages a local model has cleared
+(``engineering-hub vault label``) are returned.
+
 Semantic search: passages are embedded locally with Ollama (``ollama.embed_model``,
 default ``nomic-embed-text``) on a background thread after each sync, and
 search becomes hybrid once they are.  ``ENGINEERING_HUB_VAULT_EMBED=0`` turns
@@ -79,6 +82,7 @@ def get_access() -> VaultAccess:
             tags=list(settings.llm_private_tags or []),
             dirs=list(settings.llm_private_dirs or []),
         )
+        from engineering_hub.vault.cloud_view import label_key, labels_on
         from engineering_hub.vault.embed import embedder_from_settings
 
         _access = VaultAccess(
@@ -87,6 +91,7 @@ def get_access() -> VaultAccess:
             db_path=vault_db_path(settings),
             embedder=embedder_from_settings(settings),
             embed_in_background=True,
+            cleared_by=label_key(settings) if labels_on(settings) else None,
         )
     return _access
 

@@ -514,8 +514,11 @@ class AgentWorker:
     def _with_career_context(self, context: str) -> str:
         """Append the vault's job-search hub and recent career journal passages."""
         from engineering_hub.context.career_context import build_career_context
+        from engineering_hub.vault.cloud_view import view_for_backend
 
-        block = build_career_context(self._org_journal_dir)
+        block = build_career_context(
+            self._org_journal_dir, view=view_for_backend(self._backend)
+        )
         if not block:
             return context
         return f"{context.rstrip()}\n\n{block}" if context.strip() else block

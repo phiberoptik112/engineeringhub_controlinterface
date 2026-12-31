@@ -569,14 +569,31 @@ def _default_builder(profile: LLMProfile, settings: Any) -> Any:
 def guard_index(index: Any, backend_factory: Any) -> tuple[Any, list[str]]:
     """Drop private notes from *index* when the factory's profile is a cloud one.
 
-    Factories without a ``.profile`` (the global provider) are left alone, as
-    are local profiles.
+    With ``llm_privacy.local_labels`` on, passages not cleared by the local
+    labeller are blanked too, also for the global provider when that is a cloud
+    one.  Local profiles and providers are left alone.
     """
     profile = getattr(backend_factory, "profile", None)
     privacy = getattr(backend_factory, "privacy", None)
-    if profile is None or privacy is None or not profile.is_cloud:
+    if profile is None or privacy is None:
+        from engineering_hub.vault.cloud_view import _load_settings, active_view, provider_is_local
+
+        settings = _load_settings()
+        if backend_factory is None or settings is None or provider_is_local(settings):
+            return index, []
+        dropped: list[str] = []
+        view = active_view(settings)
+    elif not profile.is_cloud:
         return index, []
-    return privacy.filter_index(index)
+    else:
+        from engineering_hub.vault.cloud_view import active_view
+
+        index, dropped = privacy.filter_index(index)
+        view = active_view()
+    if view is None:
+        return index, dropped
+    seen = view.index(index)
+    return seen, sorted({*dropped, *(set(index.notes) - set(seen.notes))})
 
 
 def parse_model_list(value: str | Iterable[str]) -> list[str]:

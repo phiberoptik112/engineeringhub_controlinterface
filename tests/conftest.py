@@ -104,3 +104,9 @@ def mock_django_responses() -> dict:
             "metadata": {"client_technical_level": "moderate"},
         },
     }
+
+
+@pytest.fixture(autouse=True)
+def _no_real_privacy_config(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Tests never pick up local-label settings from this machine's real config."""
+    monkeypatch.setattr("engineering_hub.vault.cloud_view._load_settings", lambda: None)

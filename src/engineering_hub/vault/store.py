@@ -53,7 +53,7 @@ from engineering_hub.vault.index import OrgNote, VaultIndex
 from engineering_hub.vault.librarian import AGENT_HEADINGS, _fold, note_day
 
 # Bump when the schema or the chunking rules change: the cache is rebuilt.
-SCHEMA_VERSION = "2"
+SCHEMA_VERSION = "3"
 CHUNK_WORDS = 220
 EMBED_CHARS = 2000  # text sent to the embedder per chunk (title and heading included)
 
@@ -90,10 +90,12 @@ CREATE INDEX links_src ON links(src);
 CREATE INDEX links_resolved ON links(resolved);
 CREATE TABLE chunks (
     id INTEGER PRIMARY KEY, path TEXT, node_id TEXT, heading TEXT,
-    line INTEGER, lines TEXT, kind TEXT, jday TEXT, text TEXT, ehash TEXT
+    line INTEGER, lines TEXT, kind TEXT, jday TEXT, text TEXT, ehash TEXT,
+    phash TEXT
 );
 CREATE INDEX chunks_path ON chunks(path);
 CREATE INDEX chunks_ehash ON chunks(ehash);
+CREATE INDEX chunks_phash ON chunks(phash);
 CREATE VIRTUAL TABLE chunks_fts USING fts5(
     names, heading, text, tokenize = 'porter unicode61 remove_diacritics 2'
 );
@@ -107,6 +109,18 @@ CREATE TABLE IF NOT EXISTS vectors (
     hash TEXT, model TEXT, dim INTEGER, vec BLOB, PRIMARY KEY (hash, model)
 );
 """
+
+# Also kept: who may see each passage, decided by a local model (sensitivity.py).
+_LABELS_SCHEMA = """
+CREATE TABLE IF NOT EXISTS labels (
+    hash TEXT, model TEXT, audience TEXT, kind TEXT, topics TEXT, keywords TEXT,
+    reason TEXT, PRIMARY KEY (hash, model)
+);
+"""
+_CLEARED_SQL = (
+    "AND EXISTS (SELECT 1 FROM labels l WHERE l.hash = c.phash AND l.model = ? "
+    "AND l.audience = 'cloud')"
+)
 
 
 # --------------------------------------------------------------------- models
@@ -244,6 +258,15 @@ def text_hash(text: str) -> str:
     return hashlib.sha1(text.encode("utf-8")).hexdigest()
 
 
+def passage_hash(title: str, heading: str, text: str) -> str:
+    """Key for a passage's privacy label: all of its text, not just what is embedded.
+
+    :func:`embed_text` is clipped, so two passages could share an ``ehash`` and
+    differ further down; a label must never carry over to text nobody judged.
+    """
+    return text_hash("\x1f".join((title, heading, text)))
+
+
 def fts_terms(query: str) -> list[str]:
     """Distinct lower-case query words the FTS tokenizer would also produce."""
     seen: list[str] = []
@@ -281,6 +304,7 @@ class VaultStore:
             self.conn.execute("PRAGMA journal_mode=WAL")
         self.conn.execute("PRAGMA synchronous=NORMAL")
         self.conn.executescript(_VECTORS_SCHEMA)
+        self.conn.executescript(_LABELS_SCHEMA)
         # Bumped whenever chunks or vectors change; invalidates the vector matrix.
         self._generation = 0
         self._matrix: dict[str, tuple[tuple[Any, ...], Any, Any]] = {}
@@ -401,6 +425,11 @@ class VaultStore:
                     "DELETE FROM vectors WHERE hash NOT IN "
                     "(SELECT ehash FROM chunks WHERE ehash IS NOT NULL)"
                 )
+                # Labels too: their topics and keywords describe text that is gone.
+                self.conn.execute(
+                    "DELETE FROM labels WHERE hash NOT IN "
+                    "(SELECT phash FROM chunks WHERE phash IS NOT NULL)"
+                )
                 self._generation += 1
 
         stats.chunks = self.conn.execute("SELECT COUNT(*) FROM chunks").fetchone()[0]
@@ -454,10 +483,11 @@ class VaultStore:
             ehash = text_hash(embed_text(note.display_title, c.heading, c.text))
             cur = self.conn.execute(
                 "INSERT INTO chunks (path, node_id, heading, line, lines, kind, jday, text, "
-                "ehash) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                "ehash, phash) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (
                     c.path, c.node_id, c.heading, c.line, json.dumps(c.lines), note.kind,
                     jd.isoformat() if jd else None, c.text, ehash,
+                    passage_hash(note.display_title, c.heading, c.text),
                 ),
             )
             self.conn.execute(
@@ -474,6 +504,7 @@ class VaultStore:
         kind: str | None = None,
         since: date | None = None,
         include_private: bool = False,
+        cleared_by: str | None = None,
         exclude_paths: Iterable[str] = (),
         limit: int = 50,
         weights: tuple[float, float, float] = (8.0, 3.0, 1.0),
@@ -495,6 +526,9 @@ class VaultStore:
         params: list[object] = [*weights, fts_query(terms)]
         if not include_private:
             sql.append("AND f.private = 0")
+        if cleared_by:
+            sql.append(_CLEARED_SQL)
+            params.append(cleared_by)
         if kind:
             sql.append("AND c.kind = ?")
             params.append(kind)
@@ -625,6 +659,7 @@ class VaultStore:
         kind: str | None = None,
         since: date | None = None,
         include_private: bool = False,
+        cleared_by: str | None = None,
         exclude_paths: Iterable[str] = (),
         limit: int = 50,
     ) -> list[ChunkHit]:
@@ -656,6 +691,9 @@ class VaultStore:
             params: list[object] = list(by_id)
             if not include_private:
                 sql.append("AND f.private = 0")
+            if cleared_by:
+                sql.append(_CLEARED_SQL)
+                params.append(cleared_by)
             if kind:
                 sql.append("AND c.kind = ?")
                 params.append(kind)
@@ -688,6 +726,96 @@ class VaultStore:
                 ).fetchone()[0]
             except sqlite3.OperationalError:
                 return 0
+
+    # ---------------------------------------------------------- labels
+
+    def label_pending(
+        self,
+        labeler: Any,
+        *,
+        limit: int | None = None,
+        progress: Callable[[int, int], None] | None = None,
+    ) -> int:
+        """Label passages *labeler* has not judged yet, newest journals first.
+
+        Each label is saved as it is made, so a run can be stopped and resumed.
+        """
+        sql = (
+            "SELECT c.phash, f.title, c.heading, c.text FROM chunks c "
+            "JOIN files f ON f.path = c.path "
+            "LEFT JOIN labels l ON l.hash = c.phash AND l.model = ? "
+            "WHERE l.hash IS NULL AND c.text != '' GROUP BY c.phash "
+            "ORDER BY MAX(COALESCE(c.jday, '')) DESC, c.phash"
+        )
+        params: list[object] = [labeler.key]
+        if limit:
+            sql += " LIMIT ?"
+            params.append(limit)
+        with self._lock:
+            pending = self.conn.execute(sql, params).fetchall()
+        for done, (phash, title, heading, text) in enumerate(pending, 1):
+            label = labeler.label(title or "", heading or "", text)
+            with self._lock, self.conn:
+                self.conn.execute(
+                    "INSERT OR REPLACE INTO labels VALUES (?, ?, ?, ?, ?, ?, ?)",
+                    (
+                        phash, labeler.key, label.audience, label.kind,
+                        json.dumps(label.topics), json.dumps(label.keywords), label.reason,
+                    ),
+                )
+            if progress is not None:
+                progress(done, len(pending))
+        return len(pending)
+
+    def label_counts(self, key: str) -> dict[str, int]:
+        """Passages per audience for label set *key*, plus ``unlabelled``."""
+        with self._lock:
+            rows = self.conn.execute(
+                "SELECT COALESCE(l.audience, 'unlabelled'), COUNT(*) FROM chunks c "
+                "LEFT JOIN labels l ON l.hash = c.phash AND l.model = ? "
+                "WHERE c.text != '' GROUP BY 1",
+                (key,),
+            ).fetchall()
+        return {r[0]: r[1] for r in rows}
+
+    def label_topics(
+        self, key: str, *, since: date | None = None
+    ) -> list[tuple[str, str, int, str]]:
+        """(topic, kind, passages, last day) over every passage, private ones too.
+
+        For local use only: topic names of private passages are private.
+        """
+        seen: dict[tuple[str, str], tuple[int, str]] = {}
+        with self._lock:
+            rows = self.conn.execute(
+                "SELECT l.topics, l.kind, COALESCE(c.jday, '') FROM labels l "
+                "JOIN chunks c ON c.phash = l.hash WHERE l.model = ? "
+                "AND COALESCE(c.jday, '') >= ?",
+                (key, since.isoformat() if since else ""),
+            ).fetchall()
+        for topics, kind, day in rows:
+            for topic in json.loads(topics or "[]"):
+                n, last = seen.get((topic.lower(), kind), (0, ""))
+                seen[(topic.lower(), kind)] = (n + 1, max(last, day))
+        out = [(t, k, n, last) for (t, k), (n, last) in seen.items()]
+        return sorted(out, key=lambda r: (-r[2], r[0]))
+
+    def cleared_hashes(self, key: str) -> frozenset[str]:
+        """Hashes of the passages label set *key* cleared for the cloud."""
+        with self._lock:
+            rows = self.conn.execute(
+                "SELECT hash FROM labels WHERE model = ? AND audience = 'cloud'", (key,)
+            ).fetchall()
+        return frozenset(r[0] for r in rows)
+
+    def label_stamp(self) -> tuple[int, int]:
+        """Changes whenever labels are added or dropped, by any process."""
+        with self._lock:
+            return tuple(
+                self.conn.execute(
+                    "SELECT COUNT(*), COALESCE(MAX(rowid), 0) FROM labels"
+                ).fetchone()
+            )
 
     # ----------------------------------------------------------- stats
 

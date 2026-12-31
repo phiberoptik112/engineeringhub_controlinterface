@@ -29,6 +29,10 @@ class WeeklyReviewBuilder:
 
     def __init__(self, settings: Settings) -> None:
         self.settings = settings
+        from engineering_hub.vault.cloud_view import active_view, provider_is_local
+
+        # None when the reviewer runs on this machine or local labels are off.
+        self.view = None if provider_is_local(settings) else active_view(settings)
 
     def build_context(
         self,
@@ -83,6 +87,12 @@ class WeeklyReviewBuilder:
             previous_block,
             "</previous_review>",
         ]
+        if self.view is not None:
+            parts += [
+                "",
+                "Private passages were withheld on the user's machine and appear as gaps. "
+                "Do not guess at them or list them as missing entries.",
+            ]
         if focus:
             parts += ["", f"USER FOCUS: {focus}"]
 
@@ -121,6 +131,9 @@ class WeeklyReviewBuilder:
             return "(Topic registry unavailable.)"
 
         live = [t for t in taxonomy.topics if t.status in ("confirmed", "proposed")]
+        if self.view is not None:
+            # Topic names can be personal by themselves; an unknown kind may be too.
+            live = [t for t in live if t.kind and t.kind != "personal"]
         if not live:
             return "(No topics in the registry yet.)"
 
@@ -203,7 +216,7 @@ class WeeklyReviewBuilder:
         if not journal_dir.exists():
             return "(No journal directory found.)"
 
-        reader = OrgJournalReader(journal_dir)
+        reader = OrgJournalReader(journal_dir, view=self.view)
         entries = reader.collect_week(days=days)
         if not entries:
             return "(No journal entries found for this period.)"

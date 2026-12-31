@@ -4573,6 +4573,9 @@ def cmd_vault(args: argparse.Namespace) -> int:
     if sub == "search":
         return _cmd_vault_search(args, settings, roam_dir, _out)
 
+    if sub == "label":
+        return _cmd_vault_label(args, settings, roam_dir, _out)
+
     if sub == "embed":
         return _cmd_vault_embed(args, settings, roam_dir, _out)
 
@@ -4589,7 +4592,7 @@ def cmd_vault(args: argparse.Namespace) -> int:
 
     console.print(
         "[yellow]Usage:[/yellow] engineering-hub vault "
-        "{health|review|postmortem|links|librarian|eval|usage|export-index|db|search|embed|check}"
+        "{health|review|postmortem|links|librarian|eval|usage|export-index|db|search|embed|label|check}"
     )
     return 1
 
@@ -4703,6 +4706,7 @@ def _vault_access_for_cli(args: argparse.Namespace, settings, roam_dir: Path, *,
     from engineering_hub.llm.profiles import PrivacyRules
     from engineering_hub.mcp.vault import vault_db_path
     from engineering_hub.vault.access import VaultAccess
+    from engineering_hub.vault.cloud_view import label_key, labels_on
     from engineering_hub.vault.embed import embedder_from_settings
 
     db = Path(args.db).expanduser() if getattr(args, "db", None) else vault_db_path(settings)
@@ -4716,6 +4720,7 @@ def _vault_access_for_cli(args: argparse.Namespace, settings, roam_dir: Path, *,
         db_path=db,
         include_private=private,
         embedder=embedder_from_settings(settings),
+        cleared_by=label_key(settings) if labels_on(settings) else None,
     )
 
 
@@ -4731,6 +4736,50 @@ def _cmd_vault_db(args: argparse.Namespace, settings, roam_dir: Path, _out) -> i
         if sem["embedded"] < sem["chunks"]:
             _out("  run `engineering-hub vault embed` to embed the rest")
     return 0
+
+
+def _cmd_vault_label(args: argparse.Namespace, settings, roam_dir: Path, _out) -> int:
+    """``vault label``: a local model decides which passages the cloud may see."""
+    from datetime import date as _date
+
+    from engineering_hub.vault.sensitivity import (
+        LabelerUnavailable,
+        LocalLabeler,
+        NotLocalError,
+    )
+
+    try:
+        labeler = LocalLabeler(settings.llm_label_model, settings.llm_label_url)
+    except NotLocalError as exc:
+        _out(f"Error: {exc}")
+        return 1
+    access = _vault_access_for_cli(args, settings, roam_dir, private=True)
+    access.sync()
+    if args.topics:
+        since = _date.fromisoformat(args.since) if args.since else None
+        for topic, kind, n, last in access.store.label_topics(labeler.key, since=since)[:40]:
+            _out(f"  {n:4} {kind or '?':9} {last or '-':10} {topic}")
+        return 0
+
+    def progress(done: int, total: int) -> None:
+        if done == total or done % 100 == 0:
+            _out(f"  {done}/{total} passages")
+
+    code = 0
+    if not args.status:
+        try:
+            access.store.label_pending(labeler, limit=args.limit, progress=progress)
+        except LabelerUnavailable as exc:
+            _out(f"Labelling stopped: {exc}. Labels made so far are kept; run it again.")
+            code = 1
+    counts = access.store.label_counts(labeler.key)
+    _out(
+        f"{counts.get('cloud', 0)} cleared for the cloud, {counts.get('private', 0)} private, "
+        f"{counts.get('unlabelled', 0)} not labelled yet (withheld)."
+    )
+    if not settings.llm_local_labels:
+        _out("Not enforced yet: set llm_privacy.local_labels: true in config.yaml.")
+    return code
 
 
 def _cmd_vault_embed(args: argparse.Namespace, settings, roam_dir: Path, _out) -> int:
@@ -6142,6 +6191,25 @@ def main() -> int:
     vault_embed.add_argument(
         "--limit", type=int, default=None, help="Embed at most this many (newest first)"
     )
+
+    vault_label = vault_sub.add_parser(
+        "label",
+        help="Label passages cloud/private with a model on this machine (only new ones)",
+    )
+    vault_label.add_argument(
+        "--roam-dir", default=None, help="Org-roam root (default: parent of org_journal_dir)"
+    )
+    vault_label.add_argument(
+        "--db", default=None, help="Cache file (default: <workspace>/.journaler/vault.db)"
+    )
+    vault_label.add_argument(
+        "--limit", type=int, default=None, help="Label at most this many (newest first)"
+    )
+    vault_label.add_argument("--status", action="store_true", help="Only show the counts")
+    vault_label.add_argument(
+        "--topics", action="store_true", help="List topics found, private ones included"
+    )
+    vault_label.add_argument("--since", default=None, help="With --topics: from YYYY-MM-DD")
 
     vault_search = vault_sub.add_parser(
         "search",

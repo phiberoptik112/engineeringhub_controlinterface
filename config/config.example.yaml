@@ -63,6 +63,7 @@ llm_provider: "anthropic"
 # llm_privacy:
 #   private_tags: ["private"]     # #+filetags that keep a note off cloud profiles
 #   private_dirs: []              # vault-relative folders, e.g. ["personal", "health"]
+#   local_labels: true        # cloud models see only passages `vault label` cleared
 
 # Cloud hand-off: `/agent ... --backend auto` (the default) stays on the local
 # model unless the job is measurably big, then goes to cloud_profile, after the

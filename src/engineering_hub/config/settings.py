@@ -886,6 +886,19 @@ class Settings(BaseSettings):
         default_factory=list,
         description="Vault folders (relative to the roam dir) never sent to a cloud profile",
     )
+    llm_local_labels: bool = Field(
+        default=False,
+        description="Cloud models see only passages a local model has cleared "
+        "(engineering-hub vault label). Unlabelled passages are withheld.",
+    )
+    llm_label_model: str = Field(
+        default="mlx-community/Qwen3.6-35B-A3B-4bit",
+        description="Local model that labels vault passages",
+    )
+    llm_label_url: str = Field(
+        default="http://127.0.0.1:8081/v1",
+        description="OpenAI-compatible server for llm_label_model; must be on this machine",
+    )
 
     # ── Per-agent model routing ─────────────────────────────────────
     agents_reasoning_model: str = Field(
@@ -1756,6 +1769,12 @@ class Settings(BaseSettings):
                 flat_config["llm_private_tags"] = [str(t) for t in priv["private_tags"] or []]
             if priv.get("private_dirs") is not None:
                 flat_config["llm_private_dirs"] = [str(d) for d in priv["private_dirs"] or []]
+            if priv.get("local_labels") is not None:
+                flat_config["llm_local_labels"] = bool(priv["local_labels"])
+            if priv.get("label_model"):
+                flat_config["llm_label_model"] = str(priv["label_model"])
+            if priv.get("label_url"):
+                flat_config["llm_label_url"] = str(priv["label_url"])
 
         if isinstance(config.get("director"), dict):
             director = config["director"]
