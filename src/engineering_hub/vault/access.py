@@ -259,6 +259,7 @@ class VaultAccess:
         embedder: VaultEmbedder | None = None,
         embed_in_background: bool = False,
         min_similarity: float = DEFAULT_MIN_SIMILARITY,
+        cleared_by: str | None = None,
     ) -> None:
         self.root = Path(root).expanduser().resolve()
         self.privacy = privacy
@@ -267,12 +268,14 @@ class VaultAccess:
         self.skip_sections = frozenset(_fold(s) for s in skip_sections)
         self._lock = threading.Lock()
         self._index: VaultIndex | None = None
-        self._stamp: tuple[int, float] | None = None
+        self._stamp: tuple[int, float, int, int] | None = None
         self._checked_at = 0.0
         self.private_count = 0
         # Privacy rules always set the private flags in vault.db (it may be shared
         # with other callers); include_private only decides what *this* caller sees.
         self.include_private = include_private
+        # A label set (cloud_view.label_key): only passages it cleared are visible.
+        self.cleared_by = None if include_private else cleared_by
         self.store = VaultStore(db_path)
         self.last_sync: SyncStats | None = None
         # Semantic search: an embedder, and optionally a thread that embeds new
@@ -289,7 +292,7 @@ class VaultAccess:
 
     # ------------------------------------------------------------ indexing
 
-    def _fingerprint(self) -> tuple[int, float]:
+    def _fingerprint(self) -> tuple[int, float, int, int]:
         count, newest = 0, 0.0
         for dirpath, dirnames, filenames in os.walk(self.root):
             dirnames[:] = [
@@ -302,7 +305,8 @@ class VaultAccess:
                         newest = max(newest, os.stat(os.path.join(dirpath, name)).st_mtime)
                     except OSError:
                         pass
-        return count, newest
+        labels = self.store.label_stamp() if self.cleared_by else (0, 0)
+        return count, newest, *labels
 
     @property
     def index(self) -> VaultIndex:
@@ -329,6 +333,10 @@ class VaultAccess:
         )
         if private and not self.include_private:
             full = VaultIndex(full.root, {p: n for p, n in full.notes.items() if p not in private})
+        if self.cleared_by:
+            from engineering_hub.vault.cloud_view import CloudView
+
+            full = CloudView(self.store.cleared_hashes(self.cleared_by)).index(full)
         self._index = full
         self._kick_embedding()
 
@@ -590,6 +598,7 @@ class VaultAccess:
             kind=kind,
             since=since,
             include_private=self._sees_private,
+            cleared_by=self.cleared_by,
             limit=limit * 6,
         ):
             if c.score < self.min_similarity:
@@ -631,6 +640,7 @@ class VaultAccess:
             kind=kind,
             since=since,
             include_private=self._sees_private,
+            cleared_by=self.cleared_by,
             limit=max(200, limit * 20),
         )
 
@@ -722,6 +732,7 @@ class VaultAccess:
             kind=kind,
             since=since,
             include_private=self._sees_private,
+            cleared_by=self.cleared_by,
             exclude_paths=exclude_paths,
             limit=limit * 10,
         )

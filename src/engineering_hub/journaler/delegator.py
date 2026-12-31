@@ -470,6 +470,15 @@ class AgentDelegator:
                     resolved_type,
                 )
 
+        # Background work attaches raw journal text nobody picked.  The worker is
+        # final here (it may have been promoted from local to Claude above).
+        if unattended and journaler_context:
+            from engineering_hub.vault.cloud_view import view_for_backend
+
+            if view_for_backend(getattr(worker, "_backend", None)) is not None:
+                logger.info("Journal context withheld from an unattended cloud run")
+                journaler_context = ""
+
         task = ParsedTask(
             agent=resolved_type,
             status=TaskStatus.PENDING,
