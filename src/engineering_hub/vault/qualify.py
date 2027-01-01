@@ -2,8 +2,8 @@
 
 1. ``cases``   freezes about ten real tasks from your notes (hub suggestions,
    discussion answers, summaries).  They stay in the vault's outputs.
-2. ``run``     gives every case and a known-answer quiz to each model, several
-   times, and measures what a program can: answered, points backed by an exact
+2. ``run``     gives every case and a known-answer quiz to each model and
+   measures what a program can: answered, points backed by an exact
    quote, quiz answers, seconds.  Free with local models.
 3. ``review``  has a stronger (paid) model grade each claim yes or no, without
    knowing who wrote it: supported, right, useful.  It then proposes prompt
@@ -57,7 +57,7 @@ HUB_CASES, DISCUSS_CASES, SUMMARY_CASES = 5, 3, 2
 SUMMARY_DAYS = 14
 SUMMARY_LOOKBACK = 12  # periods
 SUMMARY_MIN_CHARS = 1_000
-DEFAULT_REPEAT = 3
+DEFAULT_REPEAT = 1  # the local backend picks the likeliest words, so rounds come out the same
 MAX_ERRORS = 3  # in a row, then the model is given up on
 MAX_CLAIMS = 12  # per answer, for the review
 GRADE_SAMPLE = 12
@@ -572,6 +572,21 @@ def _verdicts(rows: list[dict[str, Any]]) -> list[dict[str, str]]:
     return [v for r in rows for v in r.get("verdicts", {}).values()]
 
 
+def _same_rounds(data: dict[str, Any]) -> list[str]:
+    """A note for each model whose rounds say nothing about noise."""
+    if data["repeat"] < 2:
+        return []
+    notes = []
+    for m in data["models"]:
+        answers: dict[str, set[str]] = {}
+        for r in data["results"]:
+            if r["model"] == m and not r["error"]:
+                answers.setdefault(r["case"], set()).add(r["raw"])
+        if answers and all(len(a) == 1 for a in answers.values()):
+            notes.append(f"{m} gave the same answers in every round: count it as one round.")
+    return notes
+
+
 def render_scorecard(data: dict[str, Any]) -> str:
     cases = {c["id"]: c for c in data["cases"]}
     rows = data["results"]
@@ -579,8 +594,9 @@ def render_scorecard(data: dict[str, Any]) -> str:
         f"#+title: Model scorecard {data['started'][:16].replace('T', ' ')}",
         "#+filetags: :engineering_hub:eval:", "",
         f"{len(cases)} cases, {data['repeat']} round(s) each"
-        + (", with changed prompts" if data["prompts"] else "") + ". Small differences are noise: "
-        "look at the spread between rounds before you prefer a model.", "",
+        + (", with changed prompts" if data["prompts"] else "") + ". With this few cases, "
+        "differences of a few points or quiz answers are noise.",
+        *_same_rounds(data), "",
         "* What a program can check",
         "| model | answered | usable | points backed by a quote | quiz right | quiz per round "
         "| seconds (median) |", "|-",

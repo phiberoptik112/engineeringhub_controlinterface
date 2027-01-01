@@ -436,7 +436,7 @@ engineering-hub vault qualify agree          # your grades against the reviewer'
 ```
 
 - **Cases** are hub suggestions, discussion answers and two-week summaries. They, the runs and the scorecards stay in the vault, under `outputs/model-qualify/`.
-- **Run** gives each case and a 14-question acoustics quiz to each model three times, and measures what a program can: usable answers, points backed by an exact quote, quiz answers, speed. `--models` takes profile names, or model IDs on the local server; add `@http://127.0.0.1:8093/v1` for a model served on another port.
+- **Run** gives each case and a 14-question acoustics quiz to each model, and measures what a program can: usable answers, points backed by an exact quote, quiz answers, speed. `--models` takes profile names, or model IDs on the local server; add `@http://127.0.0.1:8093/v1` for a model served on another port. Local models give the same answer every time here, so `--repeat` only helps with cloud profiles.
 - **Review** is the paid part. A stronger model (the global provider, or `--model <profile>`) says for each claim whether it is supported, right and useful, without knowing which model wrote it. Without `--yes` it only prints the number of calls and tokens, and the cost if you give prices. It grades the first round unless you add `--all-rounds`. An interrupted review goes on where it stopped.
 - **Prompt changes** are learned from half of the cases, written to `prompts.json` in the run folder and not used anywhere by themselves. Try them with `run --prompts <file>`: only better results on the *unseen* cases count.
 - **Check the reviewer:** fill in `grade.org` (12 claims, no model names or verdicts), then run `agree`. If it often disagrees with you, don't rely on its scores.

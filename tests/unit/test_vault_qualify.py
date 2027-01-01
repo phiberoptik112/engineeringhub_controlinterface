@@ -205,6 +205,7 @@ def test_run_keeps_going_past_a_broken_model_and_writes_a_scorecard(vault: Path)
     assert len(small) == 2 * len(data["cases"]) and {r["round"] for r in small} == {1, 2}
     card = (run_dir / "scorecard.org").read_text(encoding="utf-8")
     assert "| small | 100%" in card and "offline" in card
+    assert "small gave the same answers in every round" in card
     assert latest_run(vault.parent / "out") == run_dir
 
 

@@ -6348,7 +6348,7 @@ def main() -> int:
         help="Comma-separated: profile names, or model IDs on the local server "
         "(org/name, or org/name@http://127.0.0.1:PORT/v1 for another port)",
     )
-    q_run.add_argument("--repeat", type=int, default=3, help="Rounds per case (default 3)")
+    q_run.add_argument("--repeat", type=int, default=1, help="Rounds per case (default 1)")
     q_run.add_argument("--prompts", default=None, help="Try the prompts.json a review wrote")
     q_run.add_argument("--no-quiz", action="store_true", help="Leave out the known-answer quiz")
     q_review = qualify_sub.add_parser("review", help="Have a stronger model grade a run (paid)")
