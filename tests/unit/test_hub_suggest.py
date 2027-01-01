@@ -14,7 +14,7 @@ from engineering_hub.director.queue import KIND_NOTE_APPEND, KIND_REPORT, Review
 from engineering_hub.vault import cloud_view
 from engineering_hub.vault.cloud_view import CloudView
 from engineering_hub.vault.discuss import Persona
-from engineering_hub.vault.hub_suggest import parse_proposals, run_suggest
+from engineering_hub.vault.hub_suggest import check_quotes, parse_proposals, run_suggest
 from engineering_hub.vault.index import VaultIndex
 from engineering_hub.vault.store import chunk_note, passage_hash
 
@@ -56,8 +56,8 @@ PEOPLE = [
 SECTION = """TYPE: section
 TITLE: Leak tests
 WHY: The leak is only in the journal [P1].
-TEXT: - Leak at 200 Hz [P1]
-* not a heading
+TEXT: - Leak at 200 Hz [P1 "the seal leaks at 200 Hz"]
+* not a heading [P1: "Widget gasket arrived"]
 WHY: still part of the draft"""
 GOOD = f"""{SECTION}
 
@@ -70,7 +70,7 @@ TYPE: outdated
 TITLE: Gasket status
 WHERE: waiting for a gasket
 WHY: It arrived [P1].
-TEXT: The gasket is here [P1]."""
+TEXT: The gasket is here [P1 "The Widget gasket arrived"]."""
 
 
 class Fake:
@@ -165,7 +165,7 @@ def test_cleared_passages_only_even_for_a_local_model(vault: Path, monkeypatch) 
 @pytest.mark.parametrize(
     "block, why",
     [
-        (SECTION.replace("P1", "P99"), "cites no passage"),
+        (SECTION.replace("leaks at", "sings at").replace("arrived", "left"), "no point has"),
         (SECTION.replace("Leak tests", "Status"), "the hub has that section"),
         ("TYPE: link\nTITLE: N77\nWHERE: a gasket\nWHY: x", "links to an unknown note"),
         ("TYPE: link\nTITLE: N1\nWHERE: a turbine\nWHY: x", "not in the hub"),
@@ -210,6 +210,34 @@ def test_parsing_keeps_labels_inside_a_draft() -> None:
     blocks = parse_proposals(GOOD)
     assert [b["TYPE"] for b in blocks] == ["section", "link", "outdated"]
     assert blocks[0]["TEXT"].endswith("WHY: still part of the draft")
+
+
+NOTES = {"P1": "The seal leaks at 200 Hz, he said [twice].", "P2": "Cork swells when it is wet."}
+
+
+@pytest.mark.parametrize(
+    "point, want",
+    [
+        ('- Leaks [P1 "seal leaks at 200 hz"]', "- Leaks [P1]"),
+        ('- Leaks [P1: “The seal leaks at 200 Hz”]', "- Leaks [P1]"),
+        ('- Leaks [P1 "he said [twice]"]', "- Leaks [P1]"),
+        ('- Swells [P1 "Cork swells when it is wet"]', "- Swells [P2]"),  # wrong label
+        ('- Leaks [P1 "The seal leaks ... he said"]', "- Leaks [P1]"),
+        ("- Wraps\n  over lines [P2 \"Cork swells when\"]", "- Wraps over lines [P2]"),
+        ('- Invented [P1 "the seal leaks at 300 Hz"]', ""),
+        ('- Too short [P1 "seal leaks"]', ""),
+        ("- No quote [P1]", ""),
+        ('- One of two [P1 "seal leaks at 200"] [P2 "cork is always dry"]', ""),
+    ],
+)
+def test_a_point_stays_only_with_words_that_are_in_the_notes(point: str, want: str) -> None:
+    assert check_quotes(point, NOTES) == (want, 0 if want else 1)
+
+
+def test_removed_points_are_counted_in_the_report(vault: Path) -> None:
+    _, _, items, _ = _run(vault, Fake(sam=SECTION.replace("leaks at", "sings at")))
+    assert "1 point(s) left out" in items[0].text
+    assert "Leak at 200 Hz" not in items[0].text and "not a heading" in items[0].text
 
 
 def test_director_runs_it(vault: Path, tmp_path: Path) -> None:

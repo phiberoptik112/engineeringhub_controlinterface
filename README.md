@@ -419,7 +419,7 @@ engineering-hub director accept 3f2a         # add one suggested section to the 
 
 - **Into the queue:** one report per hub with everything, plus one item for each new section nobody doubted. Accepting a section adds it under `* Agent suggestions` at the end of the hub. Your own text is never changed: links and out-of-date lines are only listed in the report.
 - Agents don't read `Agent suggestions` back as your notes. Move a section to where it belongs to make it yours.
-- **Checks:** a proposal is dropped when it cites no real passage, quotes words the hub doesn't contain, links to an unknown note or was made before. That shows it refers to your notes, not that it is right.
+- **Checks:** each point in a new section or an out-of-date note must copy the words it rests on. Points whose quote isn't in the passage are left out. A proposal is dropped when no point is left, or when it quotes words the hub doesn't contain, links to an unknown note or was made before. That shows it refers to your notes, not that it is right.
 - **Privacy:** hubs of kind `personal` are skipped. With local labels on, only cleared passages are used, even with a local model, so agents don't raise private threads on their own.
 - A hub comes up again only when new journal passages name it. One hub is about 5 to 7 model calls.
 
