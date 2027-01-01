@@ -423,6 +423,27 @@ engineering-hub director accept 3f2a         # add one suggested section to the 
 - **Privacy:** hubs of kind `personal` are skipped. With local labels on, only cleared passages are used, even with a local model, so agents don't raise private threads on their own.
 - A hub comes up again only when new journal passages name it. One hub is about 5 to 7 model calls.
 
+#### Testing local models: `vault qualify`
+
+Finds out which local model and prompt do these jobs well enough, on your own notes.
+
+```bash
+engineering-hub vault qualify cases          # freeze about ten tasks from cleared passages
+engineering-hub vault qualify run --models mlx-community/Qwen3.6-35B-A3B-4bit
+engineering-hub vault qualify review         # what a paid review would send, and its size
+engineering-hub vault qualify review --yes   # grade the run and suggest prompt changes
+engineering-hub vault qualify agree          # your grades against the reviewer's
+```
+
+- **Cases** are hub suggestions, discussion answers and two-week summaries. They, the runs and the scorecards stay in the vault, under `outputs/model-qualify/`.
+- **Run** gives each case and a 14-question acoustics quiz to each model, and measures what a program can: usable answers, points backed by an exact quote, quiz answers, speed. `--models` takes profile names, or model IDs on the local server; add `@http://127.0.0.1:8093/v1` for a model served on another port. Local models give the same answer every time here, so `--repeat` only helps with cloud profiles.
+- **Review** is the paid part. A stronger model (the global provider, or `--model <profile>`) says for each claim whether it is supported, right and useful, without knowing which model wrote it. Without `--yes` it only prints the number of calls and tokens, and the cost if you give prices. It grades the first round unless you add `--all-rounds`. An interrupted review goes on where it stopped.
+- **Prompt changes** are learned from half of the cases, written to `prompts.json` in the run folder and not used anywhere by themselves. Try them with `run --prompts <file>`: only better results on the *unseen* cases count.
+- **Check the reviewer:** fill in `grade.org` (12 claims, no model names or verdicts), then run `agree`. If it often disagrees with you, don't rely on its scores.
+- **Privacy:** cases hold only cleared passages. Each case is checked against the labels again before it goes to a cloud model, and left out if its notes changed since.
+
+Local servers can mix up requests that arrive together (seen with mlx-lm 0.31.1 and Qwen3.6). Start `mlx_lm.server` with `--prompt-concurrency 1 --decode-concurrency 1`.
+
 #### Local privacy labels: `vault label`
 
 One journal page can mix technical and personal text, which note-level tags can't separate. With local labels, a model on your machine marks each passage `cloud` or `private` and records its kind, topics and keywords. Cloud models then see only the cleared passages.

@@ -427,6 +427,13 @@ class Review:
     dropped: list[str]
 
 
+def proposer_system(p: Persona) -> str:
+    return (
+        f"You are {p.name}, a coworker who helps an engineer keep their notes useful.\n\n"
+        f"Your role: {p.role}\nYou look at: {'; '.join(p.focus)}\n\n{RULES}"
+    )
+
+
 def review_hub(hub: Hub, ctx: HubContext, personas: list[Persona], backend: Any,
                max_tokens: int, made: list[str], today: date) -> Review:
     """Proposals from each person, checked, then a second opinion from the others."""
@@ -435,12 +442,6 @@ def review_hub(hub: Hub, ctx: HubContext, personas: list[Persona], backend: Any,
               f"{_note_text(hub.note)[:800]}", hub.note, [])
     who = pick_personas(personas, job, backend, max_tokens)
     base = f"TODAY: {today:%Y-%m-%d %A}\n\n{ctx.text}"
-
-    def system(p: Persona) -> str:
-        return (
-            f"You are {p.name}, a coworker who helps an engineer keep their notes useful.\n\n"
-            f"Your role: {p.role}\nYou look at: {'; '.join(p.focus)}\n\n{RULES}"
-        )
 
     known = {_fold(m) for m in made}
     kept: list[Suggestion] = []
@@ -451,7 +452,7 @@ def review_hub(hub: Hub, ctx: HubContext, personas: list[Persona], backend: Any,
             ask += "\nYOUR COWORKERS ALREADY PROPOSED, so propose other things:\n" + "\n".join(
                 f"- {s.key}: {s.why}" for s in kept
             )
-        raw = _ask(backend, system(p), ask, max_tokens)
+        raw = _ask(backend, proposer_system(p), ask, max_tokens)
         blocks = parse_proposals(raw)
         if not blocks and not re.search(r"\bnothing\b", raw, re.IGNORECASE):
             dropped.append(f"{p.short}: the answer could not be read")
@@ -476,7 +477,8 @@ def review_hub(hub: Hub, ctx: HubContext, personas: list[Persona], backend: Any,
             + (f"On: {s.where}\n" if s.where else "") + f"Why: {s.why}\n{s.text}".strip()
             for i, s in others
         )
-        raw = _ask(backend, system(p), f"{base}\n\n{_SECOND}\nPROPOSALS:\n{listed}", max_tokens)
+        raw = _ask(backend, proposer_system(p),
+                   f"{base}\n\n{_SECOND}\nPROPOSALS:\n{listed}", max_tokens)
         mine = dict(others)
         for line in raw.splitlines():
             if (m := _VERDICT_RE.match(line)) and (s := mine.pop(int(m[1]), None)):
