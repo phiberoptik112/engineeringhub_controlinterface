@@ -14,7 +14,16 @@ from engineering_hub.director.jobs import Director, DirectorState, load_job_spec
 from engineering_hub.director.queue import ACCEPTED, REJECTED, ReviewQueue
 from engineering_hub.vault import cloud_view, discuss
 from engineering_hub.vault.cloud_view import CloudView
-from engineering_hub.vault.discuss import Persona, find_requests, run_discuss, to_org
+from engineering_hub.vault.discuss import (
+    Context,
+    Job,
+    Persona,
+    find_requests,
+    hold_discussion,
+    pick_personas,
+    run_discuss,
+    to_org,
+)
 from engineering_hub.vault.index import VaultIndex, parse_org_text
 from engineering_hub.vault.store import chunk_note, passage_hash
 
@@ -73,6 +82,8 @@ class Fake:
         self.prompts.append(system + user)
         if system.startswith("Pick"):
             return '{"ids": ["nora-id", "sam-id", "made-up"]}'
+        if system.startswith("Check"):
+            return "NO ERRORS"
         if system.startswith("Summarize"):
             return json.dumps({"agree": ["Loss matters [P1]"], "questions": ["Which seal?"],
                                "unsupported": ["Sam: a deadline"]})
@@ -278,3 +289,157 @@ def test_director_runs_it_and_labels_come_first(vault: Path, tmp_path: Path) -> 
 def test_shipped_personas_load() -> None:
     people = discuss.load_discussion_personas()
     assert len(people) >= 3 and all(p.id and p.role for p in people)
+
+
+TEAM = [
+    Persona("sam", "Sam (Engineer)", "measures coupler loss", kinds=["technical"]),
+    Persona("nora", "Nora (Modeler)", "simulates", kinds=["technical"]),
+    Persona("alex", "Alex (Manager)", "plans", kinds=["planning", "communication"]),
+    Persona("remy", "Remy (Story)", "stories", kinds=["creative", "communication"]),
+    Persona("iris", "Iris (Design)", "prototypes", kinds=["design", "creative"]),
+    Persona("kai", "Kai (Software)", "code", kinds=["software"]),
+]
+
+
+class Script:
+    """Replies by the first word of the system prompt; the last reply of a list repeats."""
+
+    def __init__(self, **replies) -> None:
+        self.replies = {"Summarize": '{"agree": ["x"]}', "Check": "NO ERRORS", **replies}
+        self.calls: list[tuple[str, str]] = []
+        self.tokens: list[int] = []
+
+    def complete(self, system: str, user: str, max_tokens: int) -> str:
+        self.calls.append((system, user))
+        self.tokens.append(max_tokens)
+        reply = self.replies.get(system.split()[0], "My view.")
+        if isinstance(reply, list):
+            return reply.pop(0) if len(reply) > 1 else reply[0]
+        return reply
+
+
+def _job(names=(), depth="", topic="Widget", question="why?") -> Job:
+    note = parse_org_text("#+title: n\n* A\ntext\n", "n.org")
+    return Job(topic, question, note, [], "k", list(names), depth=depth)
+
+
+@pytest.mark.parametrize(
+    ("kinds", "ids", "want"),
+    [
+        (["creative"], ["sam", "nora", "alex"], ["remy", "iris"]),  # nobody it picked fits
+        (["creative"], ["remy", "sam"], ["remy", "iris"]),
+        (["technical"], ["sam", "nora"], ["sam", "nora"]),
+        (["software", "technical"], ["sam", "nora", "kai"], ["kai", "sam", "nora"]),
+        (["technical", "communication"], ["nora", "sam", "alex"], ["nora", "alex", "sam"]),
+        (["nonsense"], ["sam", "kai"], ["sam", "kai"]),  # no usable kind: its own pick
+    ],
+)
+def test_people_fit_the_kind_of_question(kinds, ids, want) -> None:
+    backend = Script(Pick=json.dumps({"kinds": kinds, "ids": ids}))
+    assert [p.id for p in pick_personas(TEAM, _job(), backend, 100)] == want
+
+
+def test_named_people_are_never_overruled() -> None:
+    backend = Script()
+    assert [p.id for p in pick_personas(TEAM, _job(["sam"]), backend, 100)] == ["sam"]
+    assert not backend.calls
+
+
+def test_depth_in_the_question_wins_and_lasts(vault: Path, labels) -> None:
+    (vault / "journal/2026-12-15.org").write_text(
+        f":PROPERTIES:\n:ID: {DAY}\n:END:\n#+title: 2026-12-15\n* Thoughts\n"
+        "@discuss Widget (sam, deep): why?\n@discuss Widget (deep dive): a name, not a depth?\n",
+        encoding="utf-8",
+    )
+    jobs = find_requests(VaultIndex.build(vault), PEOPLE)
+    assert [(j.topic, j.names, j.depth) for j in jobs] == [
+        ("Widget", ["sam-id"], "deep"), ("Widget (deep dive)", [], ""),
+    ]
+    cloud = Fake()
+    _, _, items, queue = _run(vault, cloud, limit=1, depth="short")
+    assert "350 to 500 words" in cloud.prompts[0]
+    path = _accept(queue, items[0])
+    assert ":DISCUSS_DEPTH: deep" in path.read_text()
+    path.write_text(path.read_text() + "Because.\n", encoding="utf-8")
+    cloud = Fake()
+    _run(vault, cloud, limit=1)
+    assert "Because." in cloud.prompts[0] and "350 to 500 words" in cloud.prompts[0]
+    with pytest.raises(ValueError, match="depth"):
+        _run(vault, Fake(), depth="huge")
+
+
+def test_deep_answers_get_more_room() -> None:
+    ctx = Context("notes", {}, "")
+    for depth, tokens in (("short", 100), ("deep", discuss.DEEP_RESPONSE_TOKENS)):
+        backend = Script()
+        hold_discussion(_job(["sam", "nora"]), ctx, TEAM, backend, 100, depth=depth)
+        assert set(backend.tokens) == {tokens}
+
+
+def test_answering_yourself_is_asked_again() -> None:
+    backend = Script(You=["View.", "View.", "Sam, I agree with Nora.", "Nora, I agree.",
+                          "**Nora:** Sam, no."])
+    talk = hold_discussion(_job(["sam", "nora"]), Context("notes", {}, ""), TEAM, backend, 100)
+    assert talk.responses == {"sam": "Nora, I agree.", "nora": "Sam, no."}
+    assert sum("A first try" in u for _, u in backend.calls) == 1
+
+
+def test_possible_errors_open_the_note_and_reach_the_wrap_up(vault: Path) -> None:
+    found = (
+        'WHO: Sam\nCLAIM: "more loss" is louder.\nWRONG: Backwards, $\\rho$.\n'
+        "RIGHT: More loss is\nquieter [P1].\nSURE: no\n\nWHO: Nora\nCLAIM: only a claim\n"
+    )
+
+    def run(reply: str) -> tuple[str, Script]:
+        backend = Script(Check=reply, Pick='{"ids": ["sam-id", "nora-id"]}')
+        _, _, items, queue = _run(vault, backend, redo=True)
+        queue.resolve(items[0], REJECTED)
+        return items[0].text, backend
+
+    text, backend = run(found)
+    assert text.index("** Possible errors") < text.index("** Where they agree")
+    assert 'Look this up: Sam said: "more loss" is louder. Backwards, $\\rho$.' in text
+    assert "Instead: More loss is quieter" in text
+    assert "only a claim" not in text
+    assert "POSSIBLE ERRORS:\n- Look this up: Sam" in backend.calls[-1][1]
+    assert "not proof" in run("**NO ERRORS**")[0]
+    text, backend = run("no idea")
+    assert "nothing below was checked" in " ".join(text.split())
+    assert "POSSIBLE ERRORS:" not in backend.calls[-1][1]
+
+
+def test_latex_does_not_break_model_json() -> None:
+    from engineering_hub.vault.review import _extract_json
+
+    got = _extract_json(r'{"agree": ["$\rho c$ \"x\" \omega\n"]}')
+    assert "x" in got["agree"][0] and "\\omega" in got["agree"][0]
+
+
+def test_story_talk_is_not_fact_checked() -> None:
+    backend = Script()
+    talk = hold_discussion(_job(["remy", "iris"]), Context("x", {}, ""), TEAM, backend, 100)
+    assert talk.corrections is None and not talk.check_failed
+    assert not any(s.startswith("Check") for s, _ in backend.calls)
+
+
+def test_models_are_told_today_and_how_old_a_passage_is(vault: Path) -> None:
+    cloud = Fake()
+    _run(vault, cloud)
+    assert "TODAY: 2026-12-16 Wednesday" in cloud.prompts[1]
+    assert "(2026-12-15, yesterday)" in cloud.prompts[1]
+    assert discuss._ago(datetime(2026, 5, 18).date(), NOW.date()).endswith("7 months ago")
+
+
+def test_shipped_roles_cover_every_kind_and_new_ones_stay_out_of_the_roundtable() -> None:
+    from engineering_hub.journaler.discussion_briefing import DiscussionBriefingGenerator
+
+    people = discuss.load_discussion_personas()
+    covered = {k for p in people for k in p.kinds}
+    assert covered == set(discuss.KINDS) and all(p.kinds for p in people)
+    folder = Path(__file__).resolve().parents[2] / "personas"
+    table = DiscussionBriefingGenerator.from_personas_dir(
+        personas_dir=folder, history_store=None, engine=None
+    )
+    ids = {p.id for p in table._personas}
+    assert ids == {p.id for p in people} - {"story-partner", "product-designer",
+                                             "software-engineer"}

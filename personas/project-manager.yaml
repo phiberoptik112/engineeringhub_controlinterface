@@ -1,5 +1,6 @@
 id: project-manager
 display_name: "Alex (Project Manager)"
+kinds: [planning, communication]
 role_summary: >
   Tracks project timelines, budget health, client commitments, and cross-team blockers.
   Alex keeps an eye on whether projects are on schedule, flags resource bottlenecks, and

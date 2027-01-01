@@ -1,5 +1,6 @@
 id: acoustic-engineer
 display_name: "Sam (Acoustic Engineer)"
+kinds: [technical]
 role_summary: >
   Owns technical execution: measurement methodology, equipment setup, data quality,
   standards compliance, and the defensibility of engineering conclusions. Sam is the

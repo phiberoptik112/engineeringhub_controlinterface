@@ -381,9 +381,20 @@ Write a question in a journal or project note, on its own line:
 ```org
 @discuss Widget: is the coupling loss worth measuring again?
 @discuss Widget (sam, nora): which model would you trust here?
+@discuss Widget (deep): what would a second version look like?
 ```
 
-Two or three personas (from `personas/`, or the ones you name) read the topic's home note, recent journal passages and the best keyword matches. Each answers on its own, then responds to the others, and a wrap-up lists agreements, disagreements, questions for you and next steps, with links to the passages cited. It also lists claims your notes don't back up. That check is made by the model too, so treat a discussion as opinions to test, not as findings.
+Two or three personas (from `personas/`, or up to three you name) read the topic's home note, recent journal passages and the best keyword matches. Each answers on its own, then responds to the others, and a wrap-up lists agreements, disagreements, questions for you and next steps, with links to the passages cited. It also lists claims your notes don't back up. When someone technical takes part, a separate call looks for wrong physics, math and standards, and the note opens with the possible errors it found. Both checks are made by the model too, and a small local model often gets them wrong, so treat a discussion as opinions to test, not as findings.
+
+Without names, the model says what kind of help the question asks for (`technical`, `software`, `design`, `creative`, `communication` or `planning`), and the people are held to that through `kinds:` in their persona file. `discuss_only: true` keeps a persona out of the journaler's daily roundtable.
+
+| Depth | Each view | Each response |
+|-------|-----------|---------------|
+| `short` | under 120 words | under 70 |
+| `standard` (default) | under 200 | under 120 |
+| `deep` | 350 to 500, with the reasoning worked through | 150 to 250 |
+
+Set it for one question with `(deep)`, which its later rounds keep, for a run with `--depth`, or for the nightly job with `depth:`. Models treat the word limits as a guide.
 
 ```bash
 engineering-hub vault discuss --dry-run   # what would run, and on which model
@@ -393,7 +404,7 @@ engineering-hub director accept 3f2a      # create discussions/<date>-<topic>_<k
 
 - **Reply** under `Your reply` in the note, or in a journal passage that links to it. The next run adds a round, again through the queue.
 - **Privacy:** with local labels on, a cloud model gets cleared passages only. If your question or reply is not cleared, that round runs on the local labelling model with the full notes. A new note made that way is tagged `private`, which keeps it from cloud models for good.
-- A question runs once. Editing it makes it a new question; `--redo` runs the ones you rejected. A round is about 6 to 8 model calls.
+- A question runs once. Editing it makes it a new question; `--redo` runs the ones you rejected. A round is about 5 to 9 model calls, plus a retry when someone answers themself.
 - Agent-written sections and discussion notes are never read for `@discuss`, so agents can't start discussions.
 
 #### Local privacy labels: `vault label`
@@ -1560,6 +1571,8 @@ system_prompt_suffix: |
 | Taylor (Client Liaison) | Communication quality, relationship health, outstanding client items |
 | Jordan (Standards Reviewer) | ASTM/ISO/IBC compliance, citation accuracy, defensibility |
 | Morgan (Coordination Liaison) | Client coordination signals, scope drift, implied tasks |
+
+Three more, marked `discuss_only`, take part in [`@discuss`](#discussions-discuss) but not in this roundtable: Remy (Story Partner), Iris (Product Designer) and Kai (Software Engineer).
 
 Each persona maintains an append-only history log under `.journaler/personas/{id}/history.jsonl`, injected back as past context in subsequent sessions for continuity across days.
 

@@ -1,5 +1,6 @@
 id: acoustic-sim-expert
 display_name: "Nora (Acoustic Sim Expert)"
+kinds: [technical]
 role_summary: >
   Owns electroacoustic simulation and transducer modeling: loudspeaker driver behavior,
   horn and waveguide geometry, and enclosure/cabinet design. Nora bridges the gap between

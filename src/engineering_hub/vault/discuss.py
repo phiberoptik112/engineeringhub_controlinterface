@@ -4,15 +4,18 @@ Write a line like this in a journal or project note::
 
     @discuss Widget: is the coupling loss worth measuring again?
     @discuss Widget (sam, nora): which model would you trust here?
+    @discuss Widget (deep): what would a second version look like?
 
 A run turns each new line into one discussion:
 
 1. **Context, no model.**  The topic's home node (the vault's Topic hubs table,
    else a note with that title or alias), recent journal passages that name it,
    and the best keyword matches from the rest of the vault, numbered P1, P2, ...
-2. **Positions.**  Two or three personas each answer on their own.
-3. **Responses.**  Each reads the others and says where they are wrong.
-4. **Wrap-up.**  Agreements, disagreements, questions for you, next steps.
+2. **People.**  The ones you named, else two or three who fit the kind of question.
+3. **Positions.**  Each answers on their own.
+4. **Responses.**  Each reads the others and says where they are wrong.
+5. **Check.**  For technical talk, one call looks for wrong physics, math and standards.
+6. **Wrap-up.**  Agreements, disagreements, questions for you, next steps.
 
 The result is a review queue item.  Accepting it creates one linked note in
 ``discussions/``.  Answer under its ``Your reply`` heading, or in a journal
@@ -60,19 +63,62 @@ DEFAULT_LIMIT = 2
 DEFAULT_MAX_CONTEXT_TOKENS = 8_000
 DEFAULT_RESPONSE_TOKENS = 4_000  # room for a thinking model to finish
 MAX_PERSONAS = 3
+DEEP_RESPONSE_TOKENS = 6_000  # the least a deep answer gets
 RECENT_DAYS = 14
 RECENT_PASSAGES = 5
 MATCHED_PASSAGES = 8
+
+KINDS = {
+    "technical": "acoustics, physics, measurement, modeling, standards",
+    "software": "code, data, tools, automation",
+    "design": "products, form, use, prototypes",
+    "creative": "fiction, games, art, music",
+    "communication": "explaining, pitching, clients, career",
+    "planning": "priorities, scope, schedule, next steps",
+}
+CHECKED_KINDS = {"technical", "software"}
 
 _REQUEST_RE = re.compile(r"^(?:[-+]\s+)?(?:\[.\]\s+)?@discuss\b\s*(.*)$", re.IGNORECASE)
 _NEW_ITEM_RE = re.compile(r"^(?:[-+|]|\d+[.)]\s|@discuss\b)", re.IGNORECASE)
 _NAMES_RE = re.compile(r"^(.*?)\s*\(([^()]+)\)$")
 _KEY_RE = re.compile(r"^\s*:DISCUSS_KEY:\s*(\S+)", re.MULTILINE)
 _PERSONAS_RE = re.compile(r"^\s*:DISCUSS_PERSONAS:\s*(.+?)\s*$", re.MULTILINE)
+_DEPTH_RE = re.compile(r"^\s*:DISCUSS_DEPTH:\s*(\S+)", re.MULTILINE)
 _ROUND_RE = re.compile(r"^round (\d+)\b", re.IGNORECASE)
 _CITE_RE = re.compile(r"\[\s*(P\d+(?:\s*[,;]\s*P\d+)*)\s*\]")
 
 Printer = Callable[[str], None]
+
+
+@dataclass(frozen=True)
+class Depth:
+    """How much each person writes."""
+
+    view: str
+    response: str
+
+
+DEPTHS = {
+    "short": Depth(
+        "Give your view in under 120 words: your answer, and the one reason that matters most.",
+        "in under 70 words",
+    ),
+    "standard": Depth("Give your view in under 200 words.", "in under 120 words"),
+    "deep": Depth(
+        "Give your view in 350 to 500 words. Go into depth: show your reasoning, and work "
+        "through an example, a calculation or a draft where it helps. Add one idea that "
+        "wasn't asked for, and say that it is one.",
+        "in 150 to 250 words",
+    ),
+}
+DEFAULT_DEPTH = "standard"
+
+
+def check_depth(value: str) -> str:
+    depth = str(value).strip().lower()
+    if depth not in DEPTHS:
+        raise ValueError(f"depth must be one of {', '.join(DEPTHS)}, got {value!r}")
+    return depth
 
 
 # --------------------------------------------------------------------------- requests
@@ -85,6 +131,7 @@ class Persona:
     role: str
     style: str = ""
     focus: list[str] = field(default_factory=list)
+    kinds: list[str] = field(default_factory=list)  # see KINDS; empty fits any question
 
     @property
     def short(self) -> str:
@@ -101,7 +148,8 @@ def load_discussion_personas(folder: Path | None = None) -> list[Persona]:
     if folder is None:
         return []
     return [
-        Persona(p.id, p.display_name, p.role_summary, p.communication_style, p.areas_of_focus)
+        Persona(p.id, p.display_name, p.role_summary, p.communication_style, p.areas_of_focus,
+                p.kinds)
         for p in load_personas(folder)
     ]
 
@@ -118,6 +166,7 @@ class Job:
     names: list[str] = field(default_factory=list)  # personas you asked for
     note: OrgNote | None = None  # the discussion being continued
     round: int = 1
+    depth: str = ""  # only when you asked for one
 
     @property
     def label(self) -> str:
@@ -134,16 +183,17 @@ def _is_discussion(note: OrgNote) -> bool:
     return bool(_KEY_RE.search("\n".join(note.lines[:20])))
 
 
-def _split_names(topic: str, personas: list[Persona]) -> tuple[str, list[str]]:
-    """``Widget (sam, nora)`` -> topic and persona ids, if all are personas."""
+def _split_names(topic: str, personas: list[Persona]) -> tuple[str, list[str], str]:
+    """``Widget (sam, deep)`` -> topic, persona ids and depth, if every word is one of those."""
     m = _NAMES_RE.match(topic)
     if not m:
-        return topic, []
+        return topic, [], ""
     known = {k.lower(): p.id for p in personas for k in (p.id, p.short)}
     names = [n.strip().lower() for n in m.group(2).split(",") if n.strip()]
-    if names and all(n in known for n in names):
-        return m.group(1).strip(), [known[n] for n in names]
-    return topic, []
+    if names and all(n in known or n in DEPTHS for n in names):
+        depth = next((n for n in names if n in DEPTHS), "")
+        return m.group(1).strip(), [known[n] for n in names if n in known], depth
+    return topic, [], ""
 
 
 def find_requests(index: VaultIndex, personas: list[Persona], out: Printer = print) -> list[Job]:
@@ -176,9 +226,11 @@ def find_requests(index: VaultIndex, personas: list[Persona], out: Printer = pri
                         break
                     question += " " + more.strip()
                     last = nxt
-                topic, names = _split_names(topic, personas)
+                topic, names, depth = _split_names(topic, personas)
                 key = request_key(topic, question)
-                jobs.setdefault(key, Job(topic, question, note, [(note, c)], key, names))
+                jobs.setdefault(
+                    key, Job(topic, question, note, [(note, c)], key, names, depth=depth)
+                )
     return list(jobs.values())
 
 
@@ -208,7 +260,8 @@ def find_replies(index: VaultIndex, read: dict[str, list[str]]) -> list[Job]:
         new = [(n, c) for n, c in chunks if _chunk_key(n, c) not in seen]
         if not new:
             continue
-        names = _PERSONAS_RE.search("\n".join(note.lines[:20]))
+        head = "\n".join(note.lines[:20])
+        names, depth = _PERSONAS_RE.search(head), _DEPTH_RE.search(head)
         topic = re.sub(r"^Discussion:\s*", "", note.display_title).split(" - ", 1)[0]
         out.append(
             Job(
@@ -219,6 +272,7 @@ def find_replies(index: VaultIndex, read: dict[str, list[str]]) -> list[Job]:
                 names=names.group(1).split() if names else [],
                 note=note,
                 round=max(rounds, default=1) + 1,
+                depth=depth.group(1) if depth and depth.group(1) in DEPTHS else "",
             )
         )
     return out
@@ -278,6 +332,20 @@ def _note_text(note: OrgNote) -> str:
     return "\n\n".join(parts)
 
 
+def _ago(day: date | None, today: date) -> str:
+    """``2026-05-18, 7 months ago``: old plans should not read as current ones."""
+    if day is None:
+        return "undated"
+    n = (today - day).days
+    if n < 0:
+        return f"{day}, still to come"
+    if n < 2:
+        return f"{day}, {'yesterday' if n else 'today'}"
+    if n < 60:
+        return f"{day}, {n} days ago"
+    return f"{day}, {n // 30} months ago"
+
+
 @dataclass
 class Context:
     text: str
@@ -331,7 +399,7 @@ def build_context(index: VaultIndex, job: Job, hubs: list[TopicHub], today: date
     for p in picked.values():
         label = f"P{len(passages) + 1}"
         where = " › ".join(x for x in (p.note_title, p.heading) if x)
-        block = f"[{label}] {where} ({p.day or 'undated'})\n{p.text}"
+        block = f"[{label}] {where} ({_ago(p.day, today)})\n{p.text}"
         if len(block) > room:
             continue
         room -= len(block)
@@ -355,11 +423,17 @@ Rules:
   Never invent measurements, clauses or quotes either. If something needs
   checking, say what to check. The date on a passage is only the day it was
   written.
+- Compare every date with TODAY. A deadline or plan from before today is past:
+  never call it upcoming or a risk. Don't assume it was met or missed either.
+- Before you say one thing raises, lowers or limits another, work out the
+  direction from the relation between them. If you aren't sure, say so.
+- Don't present a plan or a draft as finished work.
 - The engineer may be working alone on something of their own. Drop the parts
   of your role that don't apply.
 - If they write about their health, mood or private life, answer as a kind
   person first. Never treat it as a project risk or argue against rest.
-- Plain paragraphs or "-" lists. No headings, no greeting, no sign-off.
+- Plain paragraphs or "-" lists. No headings, no greeting, no sign-off. Write
+  formulas as plain text, like f = c / (2 L), not LaTeX.
 """
 
 
@@ -382,32 +456,76 @@ def _ask(backend: Any, system: str, user: str, max_tokens: int) -> str:
     return text
 
 
+def _fit(personas: list[Persona], chosen: list[Persona], kinds: list[str],
+         words: set[str]) -> list[Persona]:
+    """*chosen*, limited to people who suit *kinds*, with each kind covered if possible."""
+
+    def suits(p: Persona, among: list[str]) -> bool:
+        return not p.kinds or bool(set(p.kinds) & set(among))
+
+    def overlap(p: Persona) -> int:
+        return len(words & set(tokenize(p.role + " " + " ".join(p.focus))))
+
+    ranked = sorted(personas, key=overlap, reverse=True)
+    order = [p for p in chosen if suits(p, kinds)]
+    order += [p for p in ranked if suits(p, kinds) and p not in order]
+    picked: list[Persona] = []
+    for kind in kinds:  # the main kind first
+        if not any(kind in p.kinds for p in picked):
+            picked += [p for p in order if kind in p.kinds and p not in picked][:1]
+    wanted = min(MAX_PERSONAS, max(2, len([p for p in chosen if suits(p, kinds)])))
+    for p in [*order, *chosen, *ranked]:
+        if len(picked) >= wanted:
+            break
+        if p not in picked:
+            picked.append(p)
+    return picked[:MAX_PERSONAS]
+
+
 def pick_personas(
     personas: list[Persona], job: Job, backend: Any, max_tokens: int
 ) -> list[Persona]:
-    """The personas you named, else the model's pick, else the best word overlap."""
+    """The personas you named, else ones that fit the kind of question the model says it is.
+
+    The model names the kind (``KINDS``) and its pick; :func:`_fit` then holds the
+    pick to people who cover that kind.  If that fails, the best word overlap.
+    """
     by_id = {p.id: p for p in personas}
     named = [by_id[n] for n in job.names if n in by_id]
     if named:
         return named[:MAX_PERSONAS]
     if len(personas) <= 2:
         return personas
-    roster = "\n".join(f"- {p.id}: {p.role}" for p in personas)
+    roster = "\n".join(
+        f"- {p.id} ({', '.join(p.kinds) or 'any kind'}): {p.role}" for p in personas
+    )
+    kinds_help = "\n".join(f"- {k}: {v}" for k, v in KINDS.items())
+    words = set(tokenize(f"{job.topic} {job.question}"))
     try:
         raw = _ask(
             backend,
-            "Pick the 2 or 3 people who would add the most to a discussion of the question, "
-            'and who would see it differently. Answer with JSON only: {"ids": ["<id>", ...]}',
-            f"People:\n{roster}\n\nTopic: {job.topic}\nQuestion: {job.question}",
+            "Pick the people for a discussion. First name the one or two kinds of help the "
+            "question asks for, the main one first. Judge by what is being asked, not by the "
+            "person's job or other projects: a story question is creative even if an engineer "
+            "wrote it. Then pick the 2 or 3 people who cover those kinds, would add the most and "
+            "would see it differently. Answer with JSON only: "
+            '{"kinds": ["<kind>"], "ids": ["<id>", ...]}',
+            f"Kinds:\n{kinds_help}\n\nPeople:\n{roster}\n\n"
+            f"Topic: {job.topic}\nQuestion: {job.question}",
             max_tokens,
         )
-        ids = _extract_json(raw).get("ids", [])
+        data = _extract_json(raw)
+        ids = data.get("ids") or []
         chosen = list(dict.fromkeys(i for i in ids if isinstance(i, str) and i in by_id))
-        if len(chosen) >= 2:
-            return [by_id[i] for i in chosen[:MAX_PERSONAS]]
+        people = [by_id[i] for i in chosen]
+        said = data.get("kinds") or []
+        kinds = [k for k in dict.fromkeys(str(x).strip().lower() for x in said) if k in KINDS][:2]
+        if kinds:
+            return _fit(personas, people, kinds, words)
+        if len(people) >= 2:
+            return people[:MAX_PERSONAS]
     except (ValueError, AttributeError, TypeError, RuntimeError):
         pass
-    words = set(tokenize(f"{job.topic} {job.question}"))
     return sorted(
         personas, key=lambda p: -len(words & set(tokenize(p.role + " " + " ".join(p.focus))))
     )[:2]
@@ -419,7 +537,36 @@ class Talk:
     positions: dict[str, str]
     responses: dict[str, str]
     wrap: dict[str, list[str]]
+    corrections: list[str] | None = None  # None: not a technical talk, so not checked
+    check_failed: bool = False
 
+
+_CHECK_SYSTEM = """\
+Check a discussion for errors before the engineer reads it. You are the last
+person to see it, so don't trust a claim because several speakers repeat it.
+Look at each claim about physics, math, engineering or standards:
+- Direction: does changing this really raise, lower or limit that? Write the
+  governing relation for yourself first, then compare.
+- Range: in which frequency range or regime does it hold, and is that the one
+  being discussed? What really limits the result there?
+- Numbers: units, formulas, orders of magnitude, and figures given without a
+  source.
+- Standards: does that document cover this, with that range and that rating?
+- The notes: does a speaker contradict them? The notes can be wrong too.
+Also check rankings and conclusions that rest on a wrong claim. Ignore style,
+opinions and open design choices. Answer with one block per error and nothing
+else, an empty line between blocks, each label on its own line:
+WHO: <names>
+CLAIM: <what they said, short>
+WRONG: <why it is wrong>
+RIGHT: <the right statement>
+SURE: yes
+Most important first, at most 8, one or two sentences per label, no LaTeX. Put
+the same error by several speakers in one block and name them all. Use
+"SURE: no" when it needs looking up. If you find nothing, answer NO ERRORS:
+don't invent any.
+"""
+_FIELD_RE = re.compile(r"^\W*(WHO|CLAIM|WRONG|RIGHT|SURE)\W*:\W*?\s*(.*)$")
 
 _WRAP_SYSTEM = """\
 Summarize a short discussion for the engineer who asked the question. Add
@@ -433,40 +580,101 @@ not unsupported. Answer with JSON only:
  "next": ["<concrete next step>"],
  "unsupported": ["<who said it, and what the notes don't back up>"]}
 At most 4 entries per list, one or two sentences each. Use an empty list when
-there is nothing to say: don't invent a disagreement.
+there is nothing to say: don't invent a disagreement. If you get POSSIBLE
+ERRORS, those claims are in dispute, and the check can be wrong too: never list
+such a claim as an agreement or build a next step on it, unless the step is to
+look it up.
 """
 
 
+def _parse_errors(raw: str) -> list[str] | None:
+    """The blocks ``_CHECK_SYSTEM`` asks for as sentences; None if there are none to read."""
+    blocks: list[dict[str, str]] = []
+    label = ""
+    for line in raw.splitlines():
+        if m := _FIELD_RE.match(line):
+            label = m[1]
+            if label == "WHO" or not blocks or label in blocks[-1]:
+                blocks.append({})
+            blocks[-1][label] = m[2].strip()
+        elif label and line.strip():  # a field that runs over several lines
+            blocks[-1][label] += " " + line.strip()
+    out: list[str] = []
+    for e in blocks:
+        claim, wrong, right = (e.get(k, "") for k in ("CLAIM", "WRONG", "RIGHT"))
+        if not claim or not (wrong or right):
+            continue
+        lead = "Look this up: " if e.get("SURE", "").lower().startswith("no") else ""
+        text = f"{lead}{e.get('WHO') or 'Someone'} said: {claim} {wrong}".strip()
+        out.append(f"{text} Instead: {right}" if right else text)
+    if out:
+        return out[:8]
+    return [] if re.match(r"\W*no errors\b", raw, re.IGNORECASE) else None
+
+
+def _check(base: str, transcript: str, backend: Any, max_tokens: int) -> list[str] | None:
+    """Errors a fact-check call found, worst first; None when its answer can't be used."""
+    try:
+        raw = _ask(backend, _CHECK_SYSTEM, f"{base}\n\nDISCUSSION:\n{transcript}", max_tokens)
+    except RuntimeError:
+        return None
+    return _parse_errors(raw)
+
+
+def _respond(backend: Any, p: Persona, prompt: str, max_tokens: int) -> str:
+    """One response, asked again once if *p* talks to or about themself by name."""
+    label = re.compile(rf"^\W*{re.escape(p.short)}\b(?: \([^)]*\))?\W*:\W*\s*", re.IGNORECASE)
+    own = re.compile(rf"(?<!\w){re.escape(p.short)}(?!\w)")
+    text = label.sub("", _ask(backend, _persona_system(p), prompt, max_tokens))
+    if own.search(text):
+        again = (
+            f"{prompt}\n\nA first try answered {p.short} by name, but you are {p.short}. "
+            'Say "I" for your own view.'
+        )
+        text = label.sub("", _ask(backend, _persona_system(p), again, max_tokens))
+    return text
+
+
 def hold_discussion(job: Job, ctx: Context, personas: list[Persona], backend: Any,
-                    max_tokens: int) -> Talk:
+                    max_tokens: int, *, depth: str = DEFAULT_DEPTH,
+                    today: date | None = None) -> Talk:
     who = pick_personas(personas, job, backend, max_tokens)
+    size = DEPTHS[job.depth or depth]
+    if size is DEPTHS["deep"]:
+        max_tokens = max(max_tokens, DEEP_RESPONSE_TOKENS)
     if job.note is not None:
         ask = f"TOPIC: {job.topic}\n\nTHE ENGINEER REPLIED:\n{job.question}"
     else:
         ask = f"TOPIC: {job.topic}\n\nTHE ENGINEER ASKS:\n{job.question}"
-    base = f"{ctx.text}\n\n{ask}"
+    base = f"TODAY: {today or date.today():%Y-%m-%d %A}\n\n{ctx.text}\n\n{ask}"
     positions = {
-        p.id: _ask(backend, _persona_system(p), f"{base}\n\nGive your view in under 200 words.",
-                   max_tokens)
+        p.id: _ask(backend, _persona_system(p), f"{base}\n\n{size.view}", max_tokens)
         for p in who
     }
     responses: dict[str, str] = {}
     if len(who) > 1:
         for p in who:
             others = "\n\n".join(f"{o.name}:\n{positions[o.id]}" for o in who if o is not p)
-            responses[p.id] = _ask(
+            names = " and ".join(o.short for o in who if o is not p)
+            responses[p.id] = _respond(
                 backend,
-                _persona_system(p),
+                p,
                 f"{base}\n\nYOU SAID:\n{positions[p.id]}\n\nYOUR COWORKERS SAID:\n{others}\n\n"
-                "Respond to them by name in under 120 words: what you accept, what you think is "
-                "wrong or missing, and what would change your mind. Don't repeat yourself.",
+                f"You are {p.short}, speaking to {names}. Respond to them by name "
+                f"{size.response}: what you accept, what you think is wrong or missing, and "
+                "what would change your mind. Don't repeat yourself.",
                 max_tokens,
             )
     transcript = "\n\n".join(
         [f"{p.name}:\n{positions[p.id]}" for p in who]
         + [f"{p.name}, responding:\n{responses[p.id]}" for p in who if p.id in responses]
     )
-    raw = _ask(backend, _WRAP_SYSTEM, f"{base}\n\nDISCUSSION:\n{transcript}", max_tokens)
+    checked = any(not p.kinds or CHECKED_KINDS & set(p.kinds) for p in who)
+    corrections = _check(base, transcript, backend, max_tokens) if checked else None
+    talk = f"{base}\n\nDISCUSSION:\n{transcript}"
+    if corrections:
+        talk += "\n\nPOSSIBLE ERRORS:\n" + "\n".join(f"- {c}" for c in corrections)
+    raw = _ask(backend, _WRAP_SYSTEM, talk, max_tokens)
     try:
         data = _extract_json(raw)
         wrap = {
@@ -475,7 +683,7 @@ def hold_discussion(job: Job, ctx: Context, personas: list[Persona], backend: An
         }
     except (ValueError, AttributeError, TypeError):
         wrap = {"summary": [raw]}
-    return Talk(who, positions, responses, wrap)
+    return Talk(who, positions, responses, wrap, corrections, checked and corrections is None)
 
 
 # --------------------------------------------------------------------------- org output
@@ -529,6 +737,17 @@ def render_round(job: Job, talk: Talk, ctx: Context, *, model: str, local: bool,
 
     where = "ran on this machine" if local else "cloud model, cleared passages only"
     lines = [f"* Round {job.round}", f"[{now:%Y-%m-%d %a %H:%M}] {model or 'model'}, {where}.", ""]
+    if talk.corrections:
+        lines += ["** Possible errors",
+                  "A model flagged these claims from the talk below. It misses "
+                  "some and can be wrong itself, so look up the ones that matter.",
+                  *("- " + " ".join(org(c).split()) for c in talk.corrections), ""]
+    elif talk.check_failed:
+        lines += ["The check for technical errors did not work this time: nothing below was "
+                  "checked.", ""]
+    elif talk.corrections is not None:
+        lines += ["A check for technical errors found none, which is not proof there are none.",
+                  ""]
     names = {
         "agree": "Where they agree", "disagree": "Where they disagree",
         "questions": "Questions for you", "next": "Suggested next steps",
@@ -572,6 +791,7 @@ def _new_note(job: Job, talk: Talk, ctx: Context, index: VaultIndex, body: str, 
         f":ID:       {uuid.uuid4()}",
         f":DISCUSS_KEY: {job.key}",
         f":DISCUSS_PERSONAS: {' '.join(p.id for p in talk.personas)}",
+        *([f":DISCUSS_DEPTH: {job.depth}"] if job.depth else []),
         ":END:",
         f"#+title: {title}",
         "#+category: Reference",
@@ -629,6 +849,7 @@ def run_discuss(
     dry_run: bool = False,
     max_context_tokens: int = DEFAULT_MAX_CONTEXT_TOKENS,
     response_tokens: int = DEFAULT_RESPONSE_TOKENS,
+    depth: str = DEFAULT_DEPTH,
     now: datetime | None = None,
     out: Printer = print,
 ) -> DiscussResult:
@@ -636,6 +857,7 @@ def run_discuss(
     from engineering_hub.llm.profiles import guard_index
 
     now = now or datetime.now()
+    depth = check_depth(depth)
     result = DiscussResult()
     root = Path(roam_dir).expanduser().resolve()
     full = VaultIndex.build(root)
@@ -685,7 +907,9 @@ def run_discuss(
             out(f"{job.label}: not run, no {'local ' if local else ''}model is available")
             continue
         try:
-            talk = hold_discussion(job, ctx, personas, factory(), response_tokens)
+            talk = hold_discussion(
+                job, ctx, personas, factory(), response_tokens, depth=depth, today=now.date()
+            )
         except Exception as exc:  # backend errors vary by provider; tried again next run
             logger.debug("discussion failed", exc_info=True)
             result.failed += 1

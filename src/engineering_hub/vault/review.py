@@ -394,6 +394,10 @@ class ReviewResult:
     raw: str = ""
 
 
+# A backslash JSON doesn't allow, as in LaTeX (``\\rho``) inside a string.
+_BAD_ESCAPE_RE = re.compile(r'(\\["\\/bfnrt]|\\u[0-9a-fA-F]{4})|\\')
+
+
 def _extract_json(raw: str) -> Any:
     text = _THINK_RE.sub("", raw).strip()
     if "<think>" in text.lower():  # unterminated think block: keep what follows the last close
@@ -411,6 +415,9 @@ def _extract_json(raw: str) -> Any:
                 return json.loads(cand[first : last + 1])
             except (json.JSONDecodeError, ValueError):
                 pass
+    fixed = _BAD_ESCAPE_RE.sub(lambda m: m[1] or "\\\\", raw)
+    if fixed != raw:
+        return _extract_json(fixed)
     raise ValueError("no JSON object found in model output")
 
 
