@@ -7,8 +7,10 @@ looked at, the busiest first:
    name it (P1, P2, ...) and notes it could link to (N1, N2, ...).
 2. **Proposals.**  Two or three personas each propose new sections, missing
    links, lines that look out of date, and ideas.
-3. **Checks, no model.**  A proposal is dropped when its passage, link target or
-   quoted phrase doesn't exist, or when it was made before.
+3. **Checks, no model.**  Each point taken from the notes must copy the words it
+   rests on; points whose quote isn't in the passage are taken out.  A proposal is
+   dropped when nothing is left, when its link target or phrase doesn't exist, or
+   when it was made before.
 4. **Second opinion.**  The others say whether they agree, and why not.
 
 Nothing touches the note by itself.  Each hub gives one ``report`` in the review
@@ -78,7 +80,9 @@ TYPES = {
 }
 _BLOCK_KEY_RE = re.compile(r"^\W*(TYPE|TITLE|WHERE|WHY|TEXT)\b\W*?:\W*?\s*(.*)$")
 _VERDICT_RE = re.compile(r"^\W*S(\d+)\W+(agree|doubt)\b\W*(.*)$", re.IGNORECASE)
-_PASSAGE_RE = re.compile(r"(?<!\w)P\d+(?!\w)")
+# ``[P2 "the words"]``; the quote may hold brackets and quote marks of its own.
+QUOTE_RE = re.compile(r"\[\s*(P\d+)\W{0,3}?\s*[\"“](.+?)[\"”]\s*\]", re.DOTALL)
+_ITEM_RE = re.compile(r"^\s*(?:[-+*•]|\d+[.)])\s")
 _TARGET_RE = re.compile(r"(?<!\w)N\d+(?!\w)")
 
 Printer = Callable[[str], None]
@@ -254,13 +258,13 @@ Read the hub note: the one place where this topic should build up over time.
 Compare it with the passages from other notes, then propose what would help the
 engineer develop the topic. There are four types:
 - section: a part the hub lacks and the passages already have material for.
-  TITLE is the heading. TEXT is a short first draft made from the passages,
-  each point with its citation like [P2].
+  TITLE is the heading. TEXT is a short first draft made from the passages, one
+  "-" line per point.
 - link: the hub talks about a note it doesn't link to. TITLE is that note's
   label, like N3. WHERE is the exact phrase in the hub to put the link on. The
   phrase must plainly be about that note's subject: never guess from a title.
 - outdated: a line in the hub that a passage shows is no longer true. WHERE is
-  the exact line or phrase from the hub. TEXT says what changed, with [P2].
+  the exact line or phrase from the hub. TEXT says what changed.
   Compare the dates: an older passage can't make a newer line out of date.
 - idea: a direction, experiment or connection that isn't in the notes yet.
   TEXT describes it and its first small step.
@@ -270,9 +274,17 @@ TYPE: section
 TITLE: <heading, label or short name>
 WHERE: <exact words from the hub, for link and outdated>
 WHY: <one or two sentences, citing passages like [P2]>
-TEXT: <the draft, "-" lists are fine>
+TEXT:
+- <one point> [P2 "<the words it rests on>"]
 At most {PER_PERSON}, the most useful first. Stay within your role. Copy WHERE word for
 word. If nothing is worth changing, answer NOTHING.
+
+In section and outdated, every line of TEXT must end with the words of the
+passage it rests on, copied exactly, like this:
+- The seal leaks at 200 Hz [P2 "leaks at 200 Hz"]
+A plain [P2] is not enough there: a program compares the quotes with the passages
+and deletes every line without a match. Don't shorten a quote with dots, and
+leave out any point you can't back with a quote. What the hub says is not new.
 """
 
 _SECOND = """\
@@ -296,6 +308,7 @@ class Suggestion:
     by: Persona | None = None
     agree: list[tuple[str, str]] = field(default_factory=list)  # (who, why)
     doubt: list[tuple[str, str]] = field(default_factory=list)
+    removed: int = 0  # points taken out because their quote was not in the notes
 
     @property
     def key(self) -> str:
@@ -318,6 +331,59 @@ def parse_proposals(raw: str) -> list[dict[str, str]]:
     return [{k: v.strip() for k, v in b.items()} for b in blocks]
 
 
+def split_points(text: str) -> list[str]:
+    """The points of a draft: one per list item or line, with what wraps onto later lines."""
+    points: list[str] = []
+    fresh = True
+    for line in text.split("\n"):
+        if not line.strip():
+            fresh = True
+        elif fresh or _ITEM_RE.match(line):
+            points.append(line.rstrip())
+            fresh = False
+        else:
+            points[-1] += " " + line.strip()
+    return points
+
+
+def _words(text: str) -> str:
+    return " ".join(re.findall(r"[^\W_]+", text.lower()))
+
+
+def find_quote(quote: str, label: str, passages: dict[str, str]) -> str | None:
+    """The passage that has *quote* word for word: *label* if it does, else another one.
+
+    Parts around "..." are looked up one by one.  Anything under three words is
+    too short to show where a point comes from.
+    """
+    parts = [w for part in re.split(r"\.{3}|…", quote) if (w := _words(part))]
+    if sum(len(p.split()) for p in parts) < 3:
+        return None
+    for name in dict.fromkeys([label, *passages]):
+        have = f" {_words(passages.get(name, ''))} "
+        if all(f" {p} " in have for p in parts):
+            return name
+    return None
+
+
+def check_quotes(text: str, passages: dict[str, str]) -> tuple[str, int]:
+    """*text* without the points no quote backs, and how many those were.
+
+    Quotes become plain citations; one that sits in another passage than the
+    model said gets that passage's label.
+    """
+    kept: list[str] = []
+    removed = 0
+    for point in split_points(text):
+        found = [find_quote(m[2], m[1], passages) for m in QUOTE_RE.finditer(point)]
+        if not found or None in found:
+            removed += 1
+            continue
+        labels = iter(found)
+        kept.append(QUOTE_RE.sub(lambda m: f"[{next(labels)}]", point))
+    return "\n".join(kept), removed
+
+
 def check_proposal(block: dict[str, str], hub: Hub, ctx: HubContext) -> Suggestion | str:
     """The proposal as a :class:`Suggestion`, or why it can't be used."""
     kind = re.sub(r"\W", "", block.get("TYPE", "")).lower()
@@ -328,12 +394,17 @@ def check_proposal(block: dict[str, str], hub: Hub, ctx: HubContext) -> Suggesti
         return f"unknown type {kind or '(none)'}"
     if not title or not why:
         return "no title or no reason"
-    cited = set(_PASSAGE_RE.findall(f"{why} {text}"))
-    if kind in ("section", "outdated") and not cited & set(ctx.passages):
-        return "cites no passage"
     if kind in ("section", "idea") and not text:
         return "no text"
-    found = Suggestion(kind, title, why, text)
+    removed = 0
+    passages = {k: p.text for k, p in ctx.passages.items()}
+    if kind in ("section", "outdated"):
+        text, removed = check_quotes(text, passages)
+        if not text:
+            return "no point has a quote that is in the notes"
+    else:
+        text = QUOTE_RE.sub(r"[\1]", text)
+    found = Suggestion(kind, title, QUOTE_RE.sub(r"[\1]", why), text, removed=removed)
     if kind == "section" and _fold(title) in {_fold(h.title) for h in hub.note.headings}:
         return "the hub has that section"
     if kind in ("link", "outdated"):
@@ -481,6 +552,8 @@ def render_report(hub: Hub, review: Review, ctx: HubContext, now: datetime, mode
             lines.append(f"{s.by.short if s.by else 'Someone'}: {_one_line(s.why, ctx, cited)}")
             if s.text:
                 lines += ["", to_org(s.text, ctx.passages, cited), ""]
+            if s.removed:
+                lines.append(f"- {s.removed} point(s) left out: no matching quote in your notes.")
             for verb, said in (("agrees", s.agree), ("has doubts", s.doubt)):
                 lines += [f"- {name} {verb}: {_one_line(why, ctx, cited)}" for name, why in said]
         lines.append("")
