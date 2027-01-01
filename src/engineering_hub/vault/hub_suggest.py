@@ -46,6 +46,7 @@ from engineering_hub.vault.discuss import (
     Job,
     Persona,
     _ago,
+    _answer,
     _ask,
     _note_text,
     pick_personas,
@@ -79,6 +80,8 @@ TYPES = {
     "idea": "Ideas beyond your notes",
 }
 _BLOCK_KEY_RE = re.compile(r"^\W*(TYPE|TITLE|WHERE|WHY|TEXT)\b\W*?:\W*?\s*(.*)$")
+# The type on a line of its own, without its label.
+_BARE_TYPE_RE = re.compile(r"^\W*(section|link|outdated|idea)\W*\n(?=\W*TITLE\b)", re.M | re.I)
 _VERDICT_RE = re.compile(r"^\W*S(\d+)\W+(agree|doubt)\b\W*(.*)$", re.IGNORECASE)
 # ``[P2 "the words"]``; the quote may hold brackets and quote marks of its own.
 QUOTE_RE = re.compile(r"\[\s*(P\d+)\W{0,3}?\s*[\"“](.+?)[\"”]\s*\]", re.DOTALL)
@@ -100,6 +103,16 @@ class Hub:
     note: OrgNote
     passages: list[Passage]  # journal passages that name it, newest first
     new: set[str]  # keys of the ones not looked at before
+    called: re.Pattern[str] | None = None  # finds its names
+    others: re.Pattern[str] | None = None  # finds the names of the other hubs
+    other_paths: frozenset[str] = frozenset()
+
+    def is_elsewhere(self, p: Passage) -> bool:
+        """Does *p*, which only looks similar, belong to another hub?"""
+        text = f"{p.note_title}\n{p.heading}\n{p.text}"
+        if p in self.passages or (self.called and self.called.search(text)):
+            return False
+        return p.path in self.other_paths or bool(self.others and self.others.search(text))
 
 
 class SuggestState:
@@ -157,6 +170,16 @@ def cleared_index(full: VaultIndex, backend_factory: Any, hubs: list[TopicHub]) 
     return VaultIndex(seen.root, notes)
 
 
+def name_pattern(names: list[str]) -> re.Pattern[str]:
+    """Finds the names in a text, in any case, except one-word names like "Beacon".
+
+    Those are ordinary words too: "a beacon on the roof" is not about the project.
+    """
+    plain = [re.escape(n) for n in names if re.fullmatch(r"[A-Z][a-z]+", n)]
+    rest = [f"(?i:{re.escape(n)})" for n in names if not re.fullmatch(r"[A-Z][a-z]+", n)]
+    return re.compile(r"(?<!\w)(?:" + "|".join([*rest, *plain]) + r")(?!\w)")
+
+
 def find_hubs(index: VaultIndex, hubs: list[TopicHub], lib: Library, state: SuggestState,
               today: date, days: int = DEFAULT_DAYS) -> list[Hub]:
     """Hubs with journal passages that were not looked at yet, most new ones first."""
@@ -174,12 +197,21 @@ def find_hubs(index: VaultIndex, hubs: list[TopicHub], lib: Library, state: Sugg
             continue
         note = index.notes[owner[0]]
         called = list(dict.fromkeys(n for n in [*called, *note.aliases] if n.strip()))
-        rx = re.compile(r"(?<!\w)(?:" + "|".join(map(re.escape, called)) + r")(?!\w)", re.I)
-        found = [p for p in journal if rx.search(p.text) or rx.search(p.heading)]
+        rx, folded = name_pattern(called), {_fold(n) for n in called}
+        found = [
+            p for p in journal
+            if rx.search(p.text) or rx.search(p.heading)
+            or _fold(p.heading.rsplit(" › ", 1)[-1]) in folded  # a heading of just the name
+        ]
         found.sort(key=lambda p: p.day or date.min, reverse=True)
         new = {_passage_key(p) for p in found} - state.seen(node_id)
         if new:
-            out.append(Hub(note.display_title, called, note, found, new))
+            # "resume" in someone else's passage says little, so lower-case words don't count.
+            others = [n for k, v in names.items() if k != node_id for n in v
+                      if n.strip() and not re.fullmatch(r"[a-z]+", n)]
+            paths = {index.ids[k][0] for k in names if k != node_id and k in index.ids}
+            out.append(Hub(note.display_title, called, note, found, new, rx,
+                           name_pattern(others) if others else None, frozenset(paths)))
     out.sort(key=lambda h: (-len(h.new), h.title.lower()))
     return out
 
@@ -216,7 +248,8 @@ def build_context(index: VaultIndex, hub: Hub, lib: Library, made: list[str], to
     topic = Topic("hub", hub.title, hub.title, _note_text(hub.note)[:2_000])
     hits = [h.passage for h in lib.search(topic, exclude_paths={hub.note.path},
                                           limit=MATCHED_PASSAGES)]
-    picked = {p.pid: p for p in [*named, *hits]}
+    # Left out, not replaced: the next best match is a weaker one.
+    picked = {p.pid: p for p in [*named, *(p for p in hits if not hub.is_elsewhere(p))]}
     targets = _link_targets(index, hub, hits)
 
     outline = "\n".join(
@@ -319,7 +352,8 @@ class Suggestion:
 def parse_proposals(raw: str) -> list[dict[str, str]]:
     blocks: list[dict[str, str]] = []
     label = ""
-    for line in raw.replace("\r", "").split("\n"):
+    raw = _BARE_TYPE_RE.sub(r"TYPE: \1\n", raw.replace("\r", ""))
+    for line in raw.split("\n"):
         # TEXT is free text, so only a new TYPE ends it.
         if (m := _BLOCK_KEY_RE.match(line)) and (label != "TEXT" or m[1] == "TYPE"):
             label = m[1]
@@ -329,6 +363,10 @@ def parse_proposals(raw: str) -> list[dict[str, str]]:
         elif label:
             blocks[-1][label] = f"{blocks[-1].get(label, '')}\n{line.rstrip()}"
     return [{k: v.strip() for k, v in b.items()} for b in blocks]
+
+
+def _can_read(raw: str) -> bool:
+    return bool(parse_proposals(raw) or re.search(r"\bnothing\b", raw, re.IGNORECASE))
 
 
 def split_points(text: str) -> list[str]:
@@ -452,10 +490,12 @@ def review_hub(hub: Hub, ctx: HubContext, personas: list[Persona], backend: Any,
             ask += "\nYOUR COWORKERS ALREADY PROPOSED, so propose other things:\n" + "\n".join(
                 f"- {s.key}: {s.why}" for s in kept
             )
-        raw = _ask(backend, proposer_system(p), ask, max_tokens)
-        blocks = parse_proposals(raw)
-        if not blocks and not re.search(r"\bnothing\b", raw, re.IGNORECASE):
-            dropped.append(f"{p.short}: the answer could not be read")
+        got = _answer(backend, proposer_system(p), ask, max_tokens, _can_read)
+        blocks = parse_proposals(got.text)
+        if not got.readable:
+            dropped.append(f"{p.short}: the answer could not be read{got.note}")
+        elif got.cut_off:
+            dropped.append(f"{p.short}: the answer ran out of room, the rest is missing")
         for block in blocks[:PER_PERSON]:
             s = check_proposal(block, hub, ctx)
             if isinstance(s, str):

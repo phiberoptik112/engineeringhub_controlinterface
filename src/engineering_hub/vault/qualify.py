@@ -31,6 +31,7 @@ from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
+from engineering_hub.llm.answers import was_cut_off
 from engineering_hub.vault import hub_suggest as hs
 from engineering_hub.vault.discuss import (
     DEPTHS,
@@ -366,7 +367,8 @@ def run_models(
             except Exception as exc:
                 raw, row["error"] = "", str(exc)[:300] or type(exc).__name__
                 errors += 1
-            row |= {"seconds": round(clock() - start, 1), "raw": raw, **measure(case, raw)}
+            row |= {"seconds": round(clock() - start, 1), "raw": raw,
+                    "cut_off": not row["error"] and was_cut_off(backend), **measure(case, raw)}
             data["results"].append(row)
             _write_json(path, data)
             if errors >= MAX_ERRORS:
@@ -599,7 +601,7 @@ def render_scorecard(data: dict[str, Any]) -> str:
         *_same_rounds(data), "",
         "* What a program can check",
         "| model | answered | usable | points backed by a quote | quiz right | quiz per round "
-        "| seconds (median) |", "|-",
+        "| cut off | seconds (median) |", "|-",
     ]
     for m in data["models"]:
         mine = [r for r in rows if r["model"] == m]
@@ -612,7 +614,8 @@ def render_scorecard(data: dict[str, Any]) -> str:
             f"| {m} | {_pct(sum(r['answered'] for r in mine), len(mine))} "
             f"| {_pct(sum(r['usable'] for r in work), len(work))} "
             f"| {_pct(sum(r['backed'] for r in work), sum(r['points'] for r in work))} "
-            f"| {_pct(sum(r['right'] for r in quiz), len(quiz))} | {per or '-'} | {secs} |"
+            f"| {_pct(sum(r['right'] for r in quiz), len(quiz))} | {per or '-'} "
+            f"| {sum(r.get('cut_off', False) for r in mine)} | {secs} |"
         )
     if any("verdicts" in r for r in rows):
         lines += [

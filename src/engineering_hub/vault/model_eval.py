@@ -144,7 +144,7 @@ def run_model_eval(
                 out(f"  {name}: error: {cell.error}")
                 en.cells.append(cell)
                 continue
-            result = parse_review_response(raw, index, note)
+            result = parse_review_response(raw, index, note, ctx)
             usage = getattr(backend, "last_usage", None) or {}
             cell.parsed = result.parsed
             cell.kept = len(result.suggestions)

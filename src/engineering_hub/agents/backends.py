@@ -17,6 +17,7 @@ import requests
 
 from engineering_hub.core.constants import AgentType
 from engineering_hub.core.exceptions import LLMBackendError
+from engineering_hub.llm.answers import stop_reason
 from engineering_hub.llm.messages import to_ollama_messages
 
 if TYPE_CHECKING:
@@ -75,6 +76,7 @@ class AnthropicBackend:
     def __init__(self, api_key: str, model: str = "claude-sonnet-5-6") -> None:
         self._client = anthropic.Anthropic(api_key=api_key)
         self.model = model
+        self.last_stop_reason = ""
 
     def complete(self, system: str, user_message: str, max_tokens: int) -> str:
         try:
@@ -87,6 +89,7 @@ class AnthropicBackend:
         except anthropic.APIError as exc:
             raise LLMBackendError(str(exc), provider="anthropic") from exc
 
+        self.last_stop_reason = stop_reason(getattr(message, "stop_reason", ""))
         text_parts = [block.text for block in message.content if hasattr(block, "text")]
         return "\n".join(text_parts)
 
@@ -319,6 +322,7 @@ class OllamaBackend:
         self._think = think
         self.last_usage: dict[str, int] = {}
         self.last_thinking: str = ""
+        self.last_stop_reason = ""
 
     @property
     def model(self) -> str:
@@ -330,6 +334,7 @@ class OllamaBackend:
             "output_tokens": int(data.get("eval_count") or 0),
         }
         self.last_thinking = str((data.get("message") or {}).get("thinking") or "")
+        self.last_stop_reason = stop_reason(data.get("done_reason"))
 
     def complete(self, system: str, user_message: str, max_tokens: int) -> str:
         messages: list[dict[str, str]] = [

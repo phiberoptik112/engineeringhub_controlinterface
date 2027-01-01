@@ -24,6 +24,8 @@ from urllib.parse import urlsplit
 
 import requests
 
+from engineering_hub.llm.answers import stop_reason
+
 CLOUD = "cloud"
 PRIVATE = "private"
 KINDS = ("work", "project", "life", "personal", "meta")
@@ -137,6 +139,7 @@ class LocalModel:
         self.model = model
         self.base_url = require_loopback(base_url)
         self.timeout = timeout
+        self.last_stop_reason = ""
         self._session = requests.Session()
         # Never route through a proxy from the environment, and never follow a
         # redirect: either could carry a passage off this machine.
@@ -162,7 +165,9 @@ class LocalModel:
             )
             if r.status_code != 200:
                 raise LabelerUnavailable(f"local model server answered {r.status_code}")
-            return r.json()["choices"][0]["message"].get("content") or ""
+            choice = r.json()["choices"][0]
+            self.last_stop_reason = stop_reason(choice.get("finish_reason"))
+            return choice["message"].get("content") or ""
         except (requests.RequestException, ValueError, KeyError, IndexError) as exc:
             raise LabelerUnavailable(f"local model server: {type(exc).__name__}") from exc
 

@@ -21,6 +21,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Protocol
 
+from engineering_hub.llm.answers import ask
 from engineering_hub.vault.index import Heading, Mention, OrgNote, VaultIndex
 
 CHARS_PER_TOKEN = 3
@@ -43,7 +44,7 @@ decides what to apply.
 
 Look for:
 - add_link: the note discusses another note in the catalogue or neighbours but
-  does not link to it. Use only IDs that appear in the context.
+  does not link to it. Use only labels from the context, like N3.
 - add_tag: a short filetag that would group this note with related notes.
 - add_alias: another name the note's subject goes by in the text (acronyms,
   short names), so mentions elsewhere can be linked.
@@ -59,7 +60,7 @@ Rules:
 - Answer with one JSON object and nothing else, in this shape:
 {"summary": "<2-3 sentences on what the note is and its main gap>",
  "suggestions": [
-   {"type": "add_link", "target_id": "<id from context>", "where": "<phrase>",
+   {"type": "add_link", "target": "<label, like N3>", "where": "<phrase>",
     "rationale": "<why>", "confidence": 0.8},
    {"type": "add_tag", "tag": "<tag>", "rationale": "<why>", "confidence": 0.6},
    {"type": "add_alias", "alias": "<alias>", "rationale": "<why>", "confidence": 0.6},
@@ -186,19 +187,20 @@ def _split_parts(
 def _outline(note: OrgNote, max_items: int = 60) -> list[str]:
     rows = []
     for h in note.headings[:max_items]:
-        suffix = f" [id:{h.node_id}]" if h.node_id else ""
-        rows.append(f"{'  ' * (h.level - 1)}- {h.title}{suffix}")
+        rows.append(f"{'  ' * (h.level - 1)}- {h.title}")
     if len(note.headings) > max_items:
         rows.append(f"- … {len(note.headings) - max_items} more headings")
     return rows
 
 
 def _catalogue(index: VaultIndex, exclude: str, limit: int) -> list[dict[str, str]]:
-    """Non-journal notes with IDs, most linked-to first: the link targets the model may use."""
+    """Non-journal notes with IDs that *exclude* doesn't link to yet, most linked-to first."""
+    linked = index.out_links.get(exclude, ())
     rows = [
         n
         for n in index.notes.values()
-        if n.node_id and n.path != exclude and n.kind not in ("journal", "agent")
+        if n.node_id and n.path != exclude and n.path not in linked
+        and n.kind not in ("journal", "agent")
     ]
     rows.sort(key=lambda n: (-len(index.in_links.get(n.path, ())), n.display_title.lower()))
     return [
@@ -320,12 +322,27 @@ def build_review_context(
     return ctx
 
 
+def link_labels(ctx: ReviewContext) -> dict[str, str]:
+    """Node ID -> short label (N1, N2, ...) for every note the model may link to.
+
+    Models miscopy long IDs; a label is one token or two.
+    """
+    ids = [n.node_id for n in ctx.neighbours if n.direction == "in"]
+    ids += [ctx.mention_targets.get(m.target, {}).get("id") for m in ctx.mentions]
+    ids += [c["id"] for c in ctx.catalogue]
+    return {x: f"N{i}" for i, x in enumerate(dict.fromkeys(x for x in ids if x), 1)}
+
+
 def render_user_message(ctx: ReviewContext) -> str:
     """The user message sent to the model."""
+    labels = link_labels(ctx)
+
+    def tag(node_id: str | None) -> str:
+        return f"[{labels[node_id]}] " if node_id in labels else ""
+
     out: list[str] = []
     out.append(f"# Note under review: {ctx.title}")
     out.append(f"Path: {ctx.note_path}")
-    out.append(f"ID: {ctx.note_id or '(none)'}")
     out.append(f"Scope: {ctx.scope}")
     out.append(f"Filetags: {', '.join(ctx.tags) or '(none)'}")
     out.append(f"Aliases: {', '.join(ctx.aliases) or '(none)'}")
@@ -345,22 +362,22 @@ def render_user_message(ctx: ReviewContext) -> str:
         out.append("## Linked notes")
         for n in ctx.neighbours:
             arrow = "this note links to" if n.direction == "out" else "links to this note"
-            out.append(f"- {n.title} [id:{n.node_id or 'none'}] ({n.kind}, {arrow}): {n.excerpt}")
+            out.append(f"- {tag(n.node_id)}{n.title} ({n.kind}, {arrow}): {n.excerpt}")
         out.append("")
     if ctx.mentions:
         out.append("## Mentioned here without a link (found by exact title/alias match)")
         for m in ctx.mentions:
             t = ctx.mention_targets.get(m.target, {})
             out.append(
-                f"- line {m.line + 1}: \"{m.term}\" -> {t.get('title', m.target)} "
-                f"[id:{t.get('id') or 'none'}]"
+                f"- line {m.line + 1}: \"{m.term}\" -> {tag(t.get('id'))}"
+                f"{t.get('title', m.target)}"
             )
         out.append("")
     if ctx.catalogue:
-        out.append("## Notes you may link to (id | title | aliases)")
+        out.append("## Notes you may link to ([label] title | aliases)")
         for c in ctx.catalogue:
             aliases = f" | {c['aliases']}" if c["aliases"] else ""
-            out.append(f"- {c['id']} | {c['title']}{aliases}")
+            out.append(f"- {tag(c['id'])}{c['title']}{aliases}")
         out.append("")
     out.append("Return the JSON object only.")
     return "\n".join(out)
@@ -435,8 +452,14 @@ def _confidence(value: Any) -> float | None:
     return None
 
 
-def parse_review_response(raw: str, index: VaultIndex, note: OrgNote) -> ReviewResult:
-    """Parse and validate model output.  Unverifiable suggestions are dropped, not guessed."""
+def parse_review_response(
+    raw: str, index: VaultIndex, note: OrgNote, ctx: ReviewContext | None = None
+) -> ReviewResult:
+    """Parse and validate model output.  Unverifiable suggestions are dropped, not guessed.
+
+    *ctx* is what the model saw: it says which note each label stands for.
+    """
+    targets = {label: x for x, label in link_labels(ctx).items()} if ctx else {}
     try:
         data = _extract_json(raw)
     except ValueError:
@@ -469,12 +492,12 @@ def parse_review_response(raw: str, index: VaultIndex, note: OrgNote) -> ReviewR
         )
         key = ""
         if stype == "add_link":
-            tid = str(item.get("target_id") or "").strip()
-            if tid.startswith("id:"):
-                tid = tid[3:]
+            # Prompts of your own may still ask for "target_id".
+            tid = str(item.get("target") or item.get("target_id") or "").strip().strip("[]")
+            tid = targets.get(tid.upper(), tid.removeprefix("id:"))
             owner = index.ids.get(tid)
             if not owner:
-                dropped.append({"item": item, "reason": "target_id not in vault"})
+                dropped.append({"item": item, "reason": "unknown link target"})
                 continue
             target = index.notes[owner[0]]
             if target.path == note.path:
@@ -702,7 +725,10 @@ def run_review(
     max_tokens: int = DEFAULT_MAX_CONTEXT_TOKENS,
     response_tokens: int = DEFAULT_RESPONSE_TOKENS,
 ) -> tuple[ReviewContext, ReviewResult]:
-    """Build the context, call the model once, and validate the answer."""
+    """Build the context, call the model (twice if it can't be read), and validate the answer."""
     ctx = build_review_context(index, note, heading=heading, part=part, max_tokens=max_tokens)
-    raw = backend.complete(system_prompt, render_user_message(ctx), response_tokens)
-    return ctx, parse_review_response(raw, index, note)
+    answer = ask(
+        backend, system_prompt, render_user_message(ctx), response_tokens,
+        lambda raw: parse_review_response(raw, index, note, ctx).parsed,
+    )
+    return ctx, parse_review_response(answer.text, index, note, ctx)

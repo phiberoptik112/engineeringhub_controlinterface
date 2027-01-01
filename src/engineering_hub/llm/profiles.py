@@ -353,6 +353,12 @@ class FallbackBackend:
     def __getattr__(self, name: str) -> Any:
         return getattr(self.primary, name)
 
+    @property
+    def last_stop_reason(self) -> str:
+        """Why the last answer ended, from the backend that gave it."""
+        gave = self.primary if self.used == self.primary_name else self._fallback
+        return str(getattr(gave, "last_stop_reason", ""))
+
     def _fb(self) -> Any:
         if self._fallback is None:
             self._fallback = self._fallback_factory()

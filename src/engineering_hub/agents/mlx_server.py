@@ -24,6 +24,7 @@ import requests
 from engineering_hub import herdr_status
 from engineering_hub.agents.backends import ToolAwareResponse, ToolCall
 from engineering_hub.core.exceptions import LLMBackendError
+from engineering_hub.llm.answers import stop_reason
 
 logger = logging.getLogger(__name__)
 
@@ -316,6 +317,7 @@ class OpenAIMLXServerBackend:
         self._timeout_s = timeout_s
         self._sampling = sampling or MLXServerSamplingConfig()
         self._enable_thinking = enable_thinking
+        self.last_stop_reason = ""
         self._model_path = model  # alias for status / catalogs that inspect path
 
     # ------------------------------------------------------------------
@@ -592,6 +594,7 @@ class OpenAIMLXServerBackend:
         data = self._post_json(payload)
         message = self._extract_message(data)
         text = self._compose_text(message)
+        self.last_stop_reason = stop_reason(self._finish_reason(data))
         return self._append_truncation_notice(
             text,
             finish_reason=self._finish_reason(data),
