@@ -4567,6 +4567,9 @@ def cmd_vault(args: argparse.Namespace) -> int:
     if sub == "eval":
         return _cmd_vault_eval(args, settings, roam_dir, _out)
 
+    if sub == "qualify":
+        return _cmd_vault_qualify(args, settings, roam_dir, _out)
+
     if sub == "usage":
         return _cmd_vault_usage(settings, _out)
 
@@ -4598,8 +4601,8 @@ def cmd_vault(args: argparse.Namespace) -> int:
 
     console.print(
         "[yellow]Usage:[/yellow] engineering-hub vault "
-        "{health|review|postmortem|links|librarian|discuss|suggest|eval|usage|export-index|db|search|"
-        "embed|label|check}"
+        "{health|review|postmortem|links|librarian|discuss|suggest|eval|qualify|usage|export-index|db|"
+        "search|embed|label|check}"
     )
     return 1
 
@@ -4630,6 +4633,121 @@ def _cmd_vault_eval(args: argparse.Namespace, settings, roam_dir: Path, _out) ->
         seed=args.seed,
         out=_out,
     )
+
+
+def _cmd_vault_qualify(args: argparse.Namespace, settings, roam_dir: Path, _out) -> int:
+    """``vault qualify cases|run|review|agree``: test local models on your own tasks."""
+    import json as _json
+    from datetime import datetime
+
+    from engineering_hub.llm.profiles import ProfileRegistry, parse_model_list
+    from engineering_hub.vault import discuss, hub_suggest, qualify
+    from engineering_hub.vault.index import VaultIndex
+    from engineering_hub.vault.sensitivity import LocalModel, NotLocalError
+    from engineering_hub.vault.topic_hubs import read_topic_hubs
+
+    base = settings.output_dir / "model-qualify"
+    cases_path = base / qualify.CASES_FILENAME
+    now = datetime.now()
+    step = getattr(args, "qualify_command", None)
+
+    def cloud_view(factory):
+        full = VaultIndex.build(roam_dir)
+        return hub_suggest.cleared_index(full, factory, read_topic_hubs(roam_dir))
+
+    if step == "cases":
+        if cases_path.exists() and not args.force:
+            _out(f"{cases_path} exists. Use --force to replace it: older runs keep their own copy.")
+            return 1
+        people = discuss.load_discussion_personas(settings.journaler_personas_dir)
+        cases = qualify.build_cases(roam_dir, people, now.date(), args.max_context_tokens)
+        if not cases:
+            _out("No cases: no hub has new journal passages that are cleared.")
+            return 1
+        qualify.save_cases(cases_path, cases, now)
+        _out(f"{len(cases)} cases in {cases_path}")
+        return 0
+
+    if step == "run":
+        if not cases_path.exists():
+            _out("No cases yet: run `engineering-hub vault qualify cases` first.")
+            return 1
+        registry = ProfileRegistry.from_settings(settings)
+        models = {}
+        for name in parse_model_list(args.models):
+            model, _, url = name.partition("@")
+            if name in registry:
+                models[name] = registry.factory(name)
+            elif "/" in model:
+                try:
+                    found = LocalModel(model, url or settings.llm_label_url, timeout=900.0)
+                except NotLocalError as exc:
+                    _out(f"Error: {exc}")
+                    return 1
+                models[name] = lambda found=found: found
+            else:
+                known = ", ".join(registry.names()) or "none configured"
+                _out(f"Error: {name!r} is not a model profile ({known}) or a model ID with a /")
+                return 1
+        cases = qualify.load_cases(cases_path)
+        cloud = [f for f in models.values() if getattr(f, "profile", None) and f.profile.is_cloud]
+        for factory in cloud:
+            view = cloud_view(factory)
+            cases = [c for c in cases if qualify.still_cleared(c, view)]
+        extra = {}
+        if args.prompts:
+            extra = _json.loads(Path(args.prompts).expanduser().read_text(encoding="utf-8"))
+        if not args.no_quiz:
+            cases += qualify.quiz_cases()
+        run_dir = base / "runs" / f"{now:%Y%m%d-%H%M%S}"
+        data = qualify.run_models(
+            cases, models, run_dir, repeat=args.repeat, extra=extra, now=now, out=_out
+        )
+        _out(f"Scorecard: {run_dir / 'scorecard.org'}")
+        return 0 if any(r["answered"] for r in data["results"]) else 1
+
+    run_dir = Path(args.run).expanduser() if getattr(args, "run", None) else None
+    run_dir = run_dir or qualify.latest_run(base)
+    if step not in ("review", "agree"):
+        _out("Usage: engineering-hub vault qualify {cases|run|review|agree}")
+        return 1
+    if run_dir is None or not (run_dir / "results.json").exists():
+        _out("No run found: run `engineering-hub vault qualify run` first.")
+        return 1
+    data = _json.loads((run_dir / "results.json").read_text(encoding="utf-8"))
+
+    if step == "review":
+        factory, label, err = _vault_backend(args, settings)
+        if err:
+            return err
+        plan = qualify.plan_review(data, cloud_view(factory), all_rounds=args.all_rounds)
+        if plan.left_out:
+            _out(f"Left out, changed or no longer cleared: {', '.join(plan.left_out)}")
+        if not plan.rows:
+            _out("Nothing left to review.")
+            return 0
+        profile = getattr(factory, "profile", None)
+        if profile is None and settings.llm_provider == "anthropic":
+            label = settings.anthropic_model
+        price_in = args.price_in or getattr(profile, "price_in_per_m", 0.0)
+        price_out = args.price_out or getattr(profile, "price_out_per_m", 0.0)
+        _out(f"Review by {label}: {plan.describe(price_in, price_out)}")
+        if not args.yes:
+            _out("Nothing was sent. Add --yes to run it.")
+            return 0
+        qualify.run_review(run_dir, data, plan, factory(), judge_label=label, out=_out)
+        _out(f"Scorecard: {run_dir / 'scorecard.org'}")
+        _out(f"Grade a few claims yourself in {run_dir / 'grade.org'}")
+        return 0
+
+    grade = run_dir / "grade.org"
+    found = qualify.agreement(data, grade.read_text(encoding="utf-8")) if grade.exists() else {}
+    if not found or not next(iter(found.values()))[1]:
+        _out(f"No grades in {grade} yet.")
+        return 1
+    for question, (same, total) in found.items():
+        _out(f"{question}: you and the reviewer agree on {same} of {total}")
+    return 0
 
 
 def cmd_route(args: argparse.Namespace) -> int:
@@ -6216,6 +6334,36 @@ def main() -> int:
 
     for _p in (vault_review, links_suggest, vault_lib, vault_discuss, vault_suggest):
         _p.add_argument("--model", default=None, help=_model_help)
+
+    vault_qualify = vault_sub.add_parser(
+        "qualify", help="Test local models on your own tasks, graded by a stronger model"
+    )
+    qualify_sub = vault_qualify.add_subparsers(dest="qualify_command")
+    q_cases = qualify_sub.add_parser("cases", help="Freeze about ten tasks from your notes")
+    q_cases.add_argument("--force", action="store_true", help="Replace the cases you have")
+    q_cases.add_argument("--max-context-tokens", type=int, default=12_000)
+    q_run = qualify_sub.add_parser("run", help="Give the cases and a quiz to one or more models")
+    q_run.add_argument(
+        "--models", required=True,
+        help="Comma-separated: profile names, or model IDs on the local server "
+        "(org/name, or org/name@http://127.0.0.1:PORT/v1 for another port)",
+    )
+    q_run.add_argument("--repeat", type=int, default=3, help="Rounds per case (default 3)")
+    q_run.add_argument("--prompts", default=None, help="Try the prompts.json a review wrote")
+    q_run.add_argument("--no-quiz", action="store_true", help="Leave out the known-answer quiz")
+    q_review = qualify_sub.add_parser("review", help="Have a stronger model grade a run (paid)")
+    q_review.add_argument("--model", default=None, help=_model_help)
+    q_review.add_argument("--yes", action="store_true", help="Send it; without this, only estimate")
+    q_review.add_argument(
+        "--all-rounds", action="store_true", help="Grade every round, not only the first"
+    )
+    q_review.add_argument("--price-in", type=float, default=0.0, help="$ per million tokens in")
+    q_review.add_argument("--price-out", type=float, default=0.0, help="$ per million tokens out")
+    q_agree = qualify_sub.add_parser("agree", help="Compare the review with your own grades")
+    for _p in (q_review, q_agree):
+        _p.add_argument("--run", default=None, help="Run folder (default: the latest)")
+    for _p in (q_cases, q_run, q_review, q_agree):
+        _p.add_argument("--roam-dir", default=None, help="Org-roam root")
 
     vault_eval = vault_sub.add_parser(
         "eval",
