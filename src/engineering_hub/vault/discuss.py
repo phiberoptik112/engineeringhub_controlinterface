@@ -35,7 +35,7 @@ import logging
 import re
 import uuid
 from collections.abc import Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -46,6 +46,7 @@ from engineering_hub.director.queue import (
     ReviewItem,
     ReviewQueue,
 )
+from engineering_hub.llm.answers import Answer, ask
 from engineering_hub.vault.index import OrgNote, VaultIndex
 from engineering_hub.vault.librarian import Library, Passage, Topic
 from engineering_hub.vault.links import tokenize
@@ -447,13 +448,22 @@ def _persona_system(p: Persona) -> str:
     )
 
 
-def _ask(backend: Any, system: str, user: str, max_tokens: int) -> str:
+def _answer(backend: Any, system: str, user: str, max_tokens: int,
+            readable: Callable[[str], bool] = bool) -> Answer:
+    """The answer without its thinking, asked for twice if it is empty or not *readable*."""
     from engineering_hub.journaler.thinking import strip_think_blocks
 
-    text = strip_think_blocks(backend.complete(system, user, max_tokens) or "")
+    got = ask(backend, system, user, max_tokens, lambda raw: readable(strip_think_blocks(raw)))
+    text = strip_think_blocks(got.text)
     if not text:
-        raise RuntimeError("the model returned nothing")
-    return text
+        raise RuntimeError("the model returned nothing" + got.note)
+    if got.cut_off:
+        logger.warning("an answer ran out of room at %d tokens", max_tokens)
+    return replace(got, text=text)
+
+
+def _ask(backend: Any, system: str, user: str, max_tokens: int) -> str:
+    return _answer(backend, system, user, max_tokens).text
 
 
 def _fit(personas: list[Persona], chosen: list[Persona], kinds: list[str],

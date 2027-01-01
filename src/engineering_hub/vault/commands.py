@@ -10,6 +10,7 @@ from collections.abc import Callable
 from datetime import date
 from pathlib import Path
 
+from engineering_hub.llm.answers import ask
 from engineering_hub.vault.health import compute_health, render_health_markdown, save_snapshot
 from engineering_hub.vault.index import VaultIndex
 from engineering_hub.vault.review import (
@@ -160,15 +161,19 @@ def run_note_review(
             continue
         assert backend is not None
         try:
-            raw = backend.complete(system_prompt, user_message, response_tokens)
+            answer = ask(
+                backend, system_prompt, user_message, response_tokens,
+                lambda raw: parse_review_response(raw, index, note, ctx).parsed,
+            )
         except Exception as exc:  # backend errors vary by provider
             out(f"Error: model call failed: {exc}")
             return 1
-        result = parse_review_response(raw, index, note)
+        result = parse_review_response(answer.text, index, note, ctx)
         org_path, _ = write_review(ctx, result, out_dir, model_label=model_label)
         status = "" if result.parsed else " (model output not parseable; raw text kept)"
         out(
-            f"  {len(result.suggestions)} suggestions, {len(result.dropped)} dropped{status}"
+            f"  {len(result.suggestions)} suggestions, {len(result.dropped)} dropped"
+            f"{status}{answer.note}"
         )
         out(f"  Review: {org_path}")
     if dry_run:
@@ -382,11 +387,14 @@ def run_postmortem_draft(
         out("Error: no LLM backend configured")
         return 1
     try:
-        raw = backend_factory().complete(system_prompt, user_message, response_tokens)
+        answer = ask(
+            backend_factory(), system_prompt, user_message, response_tokens,
+            lambda raw: parse_draft_response(raw, ctx).parsed,
+        )
     except Exception as exc:  # backend errors vary by provider
         out(f"Error: model call failed: {exc}")
         return 1
-    result = parse_draft_response(raw, ctx)
+    result = parse_draft_response(answer.text, ctx)
     text = render_draft_note(ctx, result, org=org, model_label=model_label)
     out_dir = Path(out_dir).expanduser()
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -399,7 +407,7 @@ def run_postmortem_draft(
     status = "" if result.parsed else " (model output not parseable; raw text kept)"
     out(
         f"  {len(result.sections)} sections drafted, {len(result.unverified_quotes)} quotes "
-        f"to check{status}"
+        f"to check{status}{answer.note}"
     )
     out(f"  Draft: {dest}")
     out("  Check it, then move it into your vault (for example postmortems/) to keep it.")
@@ -474,18 +482,21 @@ def run_postmortem_patterns(
         out("Error: no LLM backend configured")
         return 1
     try:
-        raw = backend_factory().complete(system_prompt, user_message, response_tokens)
+        answer = ask(
+            backend_factory(), system_prompt, user_message, response_tokens,
+            lambda raw: parse_patterns_response(raw, ctx, index).parsed,
+        )
     except Exception as exc:  # backend errors vary by provider
         out(f"Error: model call failed: {exc}")
         return 1
-    result = parse_patterns_response(raw, ctx, index)
+    result = parse_patterns_response(answer.text, ctx, index)
     org_path, _ = write_patterns_report(
         ctx, result, out_dir, model_label=model_label, roam_root=index.root
     )
     status = "" if result.parsed else " (model output not parseable; raw text kept)"
     out(
         f"  {len(result.patterns)} patterns, {len(result.observations)} single-event "
-        f"observations, {len(result.dropped)} dropped{status}"
+        f"observations, {len(result.dropped)} dropped{status}{answer.note}"
     )
     out(f"  Report: {org_path}")
     return 0
@@ -639,22 +650,25 @@ def run_link_suggest(
                 )
                 out(f"    Prompt written to {dest}")
             continue
+        note_on = ""
         if not ctx.candidates or backend is None:
             result = heuristic_result(ctx)
         else:
             try:
-                raw = backend.complete(
-                    system_prompt, render_link_message(ctx), response_tokens
+                answer = ask(
+                    backend, system_prompt, render_link_message(ctx), response_tokens,
+                    lambda raw: parse_link_response(raw, ctx, note).parsed,
                 )
             except Exception as exc:  # backend errors vary by provider
                 out(f"Error: model call failed on {note.path}: {exc}")
                 failed = True
                 break
-            result = parse_link_response(raw, ctx, note)
+            result = parse_link_response(answer.text, ctx, note)
+            note_on = answer.note
         results.append(result)
         note_lines[note.path] = note.lines
         status = "" if result.parsed else " (model output not parseable; raw text kept)"
-        out(f"    {len(result.suggestions)} links proposed{status}")
+        out(f"    {len(result.suggestions)} links proposed{status}{note_on}")
         # Rewrite after every note so a long local run keeps what it has done.
         org_path, _ = write_link_review(run, results, out_dir, note_lines=note_lines)
 
@@ -883,21 +897,26 @@ def run_librarian(
                 )
                 out(f"    Prompt written to {dest}")
             continue
+        note_on = ""
         if backend is None or not ctx.hits:
             brief = heuristic_brief(ctx)
         else:
             try:
-                raw = backend.complete(system_prompt, render_brief_message(ctx), response_tokens)
+                answer = ask(
+                    backend, system_prompt, render_brief_message(ctx), response_tokens,
+                    lambda raw: parse_brief_response(raw, ctx).parsed,
+                )
             except Exception as exc:  # backend errors vary by provider
                 out(f"Error: model call failed on {topic.title!r}: {exc}")
                 failed = True
                 break
-            brief = parse_brief_response(raw, ctx)
+            brief = parse_brief_response(answer.text, ctx)
+            note_on = answer.note
         briefs.append(brief)
         status = "" if brief.parsed else " (model output not parseable; passages listed instead)"
         out(
             f"    {len(brief.references)} past notes, {len(brief.decisions)} decisions, "
-            f"{len(brief.lessons)} lessons{status}"
+            f"{len(brief.lessons)} lessons{status}{note_on}"
         )
         if not topics and brief.parsed:
             briefed[topic.key] = {

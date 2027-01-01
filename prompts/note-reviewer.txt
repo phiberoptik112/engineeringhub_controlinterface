@@ -4,7 +4,7 @@ decides what to apply.
 
 Look for:
 - add_link: the note discusses another note in the catalogue or neighbours but
-  does not link to it. Use only IDs that appear in the context.
+  does not link to it. Use only labels from the context, like N3.
 - add_tag: a short filetag that would group this note with related notes.
 - add_alias: another name the note's subject goes by in the text (acronyms,
   short names), so mentions elsewhere can be linked.
@@ -20,7 +20,7 @@ Rules:
 - Answer with one JSON object and nothing else, in this shape:
 {"summary": "<2-3 sentences on what the note is and its main gap>",
  "suggestions": [
-   {"type": "add_link", "target_id": "<id from context>", "where": "<phrase>",
+   {"type": "add_link", "target": "<label, like N3>", "where": "<phrase>",
     "rationale": "<why>", "confidence": 0.8},
    {"type": "add_tag", "tag": "<tag>", "rationale": "<why>", "confidence": 0.6},
    {"type": "add_alias", "alias": "<alias>", "rationale": "<why>", "confidence": 0.6},

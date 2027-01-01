@@ -158,6 +158,10 @@ class JournalerMLXBackendAdapter:
     def __init__(self, journaler_backend: Any) -> None:
         self._backend = journaler_backend
 
+    @property
+    def last_stop_reason(self) -> str:
+        return str(getattr(self._backend, "last_stop_reason", ""))
+
     def set_backend(self, journaler_backend: Any) -> None:
         """Point at a new Journaler backend (e.g. after ``/model``)."""
         self._backend = journaler_backend

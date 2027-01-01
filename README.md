@@ -252,7 +252,7 @@ engineering-hub vault review big_note --all-parts         # one model call per p
 engineering-hub vault review consultant_manager --dry-run --prompt-out /tmp/prompt.txt
 ```
 
-`vault review` sends the note (or one heading or part of it), its linked notes' opening lines, the unlinked mentions the index found, and a catalogue of linkable notes, sized to `--max-context-tokens` (default 12000, enough for a local model). The model answers in JSON with suggestions of six kinds: `add_link`, `add_tag`, `add_alias`, `split`, `stale` and `fix`. Links to IDs that don't exist, links that are already there and duplicate tags or aliases are dropped before anything is written. The result goes to `outputs/note-reviews/<timestamp>-<note>.org` with a JSON sidecar. The review file has no `:ID:`, so org-roam does not index it, and each link suggestion carries a paste-ready `[[id:...][Title]]`. Edit the system prompt in `prompts/note-reviewer.txt`.
+`vault review` sends the note (or one heading or part of it), its linked notes' opening lines, the unlinked mentions the index found, and a catalogue of linkable notes, sized to `--max-context-tokens` (default 12000, enough for a local model). The model answers in JSON with suggestions of six kinds: `add_link`, `add_tag`, `add_alias`, `split`, `stale` and `fix`. Linkable notes get short labels (`N1`, `N2`, ...) instead of their long IDs, which local models miscopy. Links to unknown labels, links that are already there and duplicate tags or aliases are dropped before anything is written. The result goes to `outputs/note-reviews/<timestamp>-<note>.org` with a JSON sidecar. The review file has no `:ID:`, so org-roam does not index it, and each link suggestion carries a paste-ready `[[id:...][Title]]`. Edit the system prompt in `prompts/note-reviewer.txt`.
 
 ### 8. Post-mortems for Interviews, Reports and Milestones
 
@@ -421,7 +421,9 @@ engineering-hub director accept 3f2a         # add one suggested section to the 
 - Agents don't read `Agent suggestions` back as your notes. Move a section to where it belongs to make it yours.
 - **Checks:** each point in a new section or an out-of-date note must copy the words it rests on. Points whose quote isn't in the passage are left out. A proposal is dropped when no point is left, or when it quotes words the hub doesn't contain, links to an unknown note or was made before. That shows it refers to your notes, not that it is right.
 - **Privacy:** hubs of kind `personal` are skipped. With local labels on, only cleared passages are used, even with a local model, so agents don't raise private threads on their own.
-- A hub comes up again only when new journal passages name it. One hub is about 5 to 7 model calls.
+- **Which passages:** those that name the hub, and up to six that only look similar. A similar one that names another hub is left out. Names are found in any case, except one-word names like `Beacon`, which need their capital (or a heading of their own) because they are ordinary words too.
+- **Unreadable answers:** if an answer can't be read, the model is asked once more and told why; one that ran out of room gets twice as much. `vault review`, `vault links`, the librarian and post-mortems do the same, and say so in their output.
+- A hub comes up again only when new journal passages name it. One hub is about 5 to 7 model calls, more if answers have to be asked for again.
 
 #### Testing local models: `vault qualify`
 
@@ -436,7 +438,7 @@ engineering-hub vault qualify agree          # your grades against the reviewer'
 ```
 
 - **Cases** are hub suggestions, discussion answers and two-week summaries. They, the runs and the scorecards stay in the vault, under `outputs/model-qualify/`.
-- **Run** gives each case and a 14-question acoustics quiz to each model, and measures what a program can: usable answers, points backed by an exact quote, quiz answers, speed. `--models` takes profile names, or model IDs on the local server; add `@http://127.0.0.1:8093/v1` for a model served on another port. Local models give the same answer every time here, so `--repeat` only helps with cloud profiles.
+- **Run** gives each case and a 14-question acoustics quiz to each model, and measures what a program can: usable answers, points backed by an exact quote, quiz answers, answers that ran out of room, speed. `--models` takes profile names, or model IDs on the local server; add `@http://127.0.0.1:8093/v1` for a model served on another port. Local models give the same answer every time here, so `--repeat` only helps with cloud profiles.
 - **Review** is the paid part. A stronger model (the global provider, or `--model <profile>`) says for each claim whether it is supported, right and useful, without knowing which model wrote it. Without `--yes` it only prints the number of calls and tokens, and the cost if you give prices. It grades the first round unless you add `--all-rounds`. An interrupted review goes on where it stopped.
 - **Prompt changes** are learned from half of the cases, written to `prompts.json` in the run folder and not used anywhere by themselves. Try them with `run --prompts <file>`: only better results on the *unseen* cases count.
 - **Check the reviewer:** fill in `grade.org` (12 claims, no model names or verdicts), then run `agree`. If it often disagrees with you, don't rely on its scores.

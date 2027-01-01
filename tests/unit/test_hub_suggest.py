@@ -14,9 +14,19 @@ from engineering_hub.director.queue import KIND_NOTE_APPEND, KIND_REPORT, Review
 from engineering_hub.vault import cloud_view
 from engineering_hub.vault.cloud_view import CloudView
 from engineering_hub.vault.discuss import Persona
-from engineering_hub.vault.hub_suggest import check_quotes, parse_proposals, run_suggest
+from engineering_hub.vault.hub_suggest import (
+    SuggestState,
+    build_context,
+    check_quotes,
+    find_hubs,
+    name_pattern,
+    parse_proposals,
+    run_suggest,
+)
 from engineering_hub.vault.index import VaultIndex
+from engineering_hub.vault.librarian import Library
 from engineering_hub.vault.store import chunk_note, passage_hash
+from engineering_hub.vault.topic_hubs import read_topic_hubs
 
 NOW = datetime(2026, 12, 20, 4, 0)
 HUB, QUIET, MOOD, SEAL, DAY = (f"11111111-0000-0000-0000-00000000000{i}" for i in range(1, 6))
@@ -251,3 +261,51 @@ def test_director_runs_it(vault: Path, tmp_path: Path) -> None:
     )
     assert director.run(NOW, dry_run=True, out=log.append) == 0
     assert "Would look at widget_testbed" in log[0]
+
+
+def test_a_one_word_name_needs_its_capital() -> None:
+    rx = name_pattern(["Beacon", "AlertBox", "site visit"])
+    hits = ["The Beacon works", "alertbox noise", "Site Visit on Monday"]
+    assert all(rx.search(t) for t in hits)
+    assert not rx.search("a beacon on the roof") and not rx.search("Beacons")
+
+
+def test_only_passages_about_the_hub_reach_the_prompt(tmp_path: Path) -> None:
+    about = "gasket seal leak pressure chamber adhesive silicone"
+    for rel, text in {
+        "CLAUDE.md": FILES["CLAUDE.md"],
+        "projects/widget.org": _note(HUB, "widget_testbed", f"* Status\nThe {about}.\n"),
+        "projects/gizmo.org": _note(QUIET, "gizmo", f"* Status\nIts {about} too.\n"),
+        "references/gaskets.org": _note(SEAL, "Gaskets", f"Any {about}.\n"),
+        "references/other.org": _note(MOOD, "Tests", f"The Gizmo {about}.\n"),
+        "journal/2026-12-15.org": _note(DAY, "2026-12-15", "* Today\n** widget\nIt moved.\n"
+                                        "** Shop\nA widget is any small part.\n"
+                                        "** Bench\nThe Widget and the Gizmo share a rig.\n"),
+        "journal/2025-01-05.org": _note(
+            "old-1", "2025-01-05", f"* Today\nWidget, Gizmo: {about}.\n"
+        ),
+        **{f"references/fill{i}.org": _note(f"fill-{i}", f"Fill {i}", f"Word{i} filler.\n")
+           for i in range(90)},
+    }.items():
+        (tmp_path / rel).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / rel).write_text(text, encoding="utf-8")
+    index, table = VaultIndex.build(tmp_path), read_topic_hubs(tmp_path)
+    lib = Library(index)
+    hubs = find_hubs(index, table, lib, SuggestState(tmp_path / "none"), NOW.date())
+    hub = next(h for h in hubs if h.title == "widget_testbed")
+    assert {p.heading for p in hub.passages} == {"Today › widget", "Today › Bench"}
+    ctx = build_context(index, hub, lib, [], NOW.date(), 4_000)
+    assert {p.path for p in ctx.passages.values()} == {
+        "journal/2026-12-15.org", "references/gaskets.org",
+        "journal/2025-01-05.org",  # too old to be news, but it names the hub
+    }
+    # A note of another project can still be linked to.
+    assert "gizmo" in {n.display_title for n in ctx.targets.values()}
+
+
+def test_a_type_without_its_label_is_read_and_a_word_in_the_draft_is_not() -> None:
+    raw = "section\nTITLE: A\nWHY: b\nTEXT:\n- one\n\n**idea**\nTITLE: C\nTEXT:\nsection\ntwo"
+    assert parse_proposals(raw) == [
+        {"TYPE": "section", "TITLE": "A", "WHY": "b", "TEXT": "- one"},
+        {"TYPE": "idea", "TITLE": "C", "TEXT": "section\ntwo"},
+    ]

@@ -23,6 +23,7 @@ from typing import Any
 import requests
 
 from engineering_hub.core.exceptions import LLMBackendError
+from engineering_hub.llm.answers import stop_reason
 from engineering_hub.llm.messages import to_openai_messages
 
 logger = logging.getLogger(__name__)
@@ -88,6 +89,7 @@ class OpenAICompatBackend:
         self._api_key_env = api_key_env
         self.last_usage: dict[str, int] = {}
         self.last_thinking: str = ""
+        self.last_stop_reason = ""
 
     @property
     def model(self) -> str:
@@ -161,7 +163,8 @@ class OpenAICompatBackend:
                 "stream": False,
             }
         )
-        msg, _ = self._message(data)
+        msg, finish = self._message(data)
+        self.last_stop_reason = stop_reason(finish)
         self.last_thinking = str(msg.get("reasoning_content") or "")
         return str(msg.get("content") or "")
 

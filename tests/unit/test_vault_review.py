@@ -12,6 +12,7 @@ from engineering_hub.vault.index import VaultIndex
 from engineering_hub.vault.review import (
     DEFAULT_SYSTEM_PROMPT,
     build_review_context,
+    link_labels,
     load_system_prompt,
     parse_review_response,
     render_user_message,
@@ -49,11 +50,12 @@ def test_context_has_body_neighbours_catalogue_and_mentions(index):
     note = index.find("Spec Draft")
     ctx = build_review_context(index, note)
     msg = render_user_message(ctx)
+    label = link_labels(ctx)[ACOUSTICS_ID]
     assert ctx.parts == 1
     assert "Mentions Acoustics Lab without linking" in msg
-    assert f"{ACOUSTICS_ID} | Acoustics Lab | ALAB" in msg  # catalogue row
+    assert f"- [{label}] Acoustics Lab | ALAB" in msg  # catalogue row
     assert any(m.target == "projects/acoustics_lab.org" for m in ctx.mentions)
-    assert f"[id:{ACOUSTICS_ID}]" in msg
+    assert f"-> [{label}] Acoustics Lab" in msg  # mention
     assert "2026-11-02" not in [c["title"] for c in ctx.catalogue]  # journals excluded
 
 
@@ -133,7 +135,7 @@ def test_parse_validates_and_drops(index):
     assert res.suggestions[0].target_path == "projects/acoustics_lab.org"
     assert res.suggestions[1].tag == "spec" and res.suggestions[1].confidence == 0.8
     reasons = sorted(d["reason"] for d in res.dropped)
-    assert "target_id not in vault" in reasons
+    assert "unknown link target" in reasons
     assert "duplicate" in reasons
     assert "tag already present" in reasons
     assert "invalid tag" in reasons
@@ -239,3 +241,40 @@ def test_health_command(vault, tmp_path):
     assert code == 0
     assert json.loads((tmp_path / "h.json").read_text())["notes"] == 5
     assert list((tmp_path / "snap").glob("*.json"))
+
+
+def test_links_use_short_labels_not_ids(index):
+    note = index.find("Spec Draft")
+    ctx = build_review_context(index, note)
+    labels = link_labels(ctx)
+    text = render_user_message(ctx)
+    label = labels[ACOUSTICS_ID]
+    assert f"[{label}] Acoustics Lab" in text
+    shown = text.replace(ctx.body, "")  # the note's own links stay as they are
+    assert not any(node_id in shown for node_id in labels)
+    for said in (label, f"[{label}]", label.lower(), ACOUSTICS_ID):
+        raw = json.dumps({"suggestions": [{"type": "add_link", "target": said}]})
+        res = parse_review_response(raw, index, note, ctx)
+        assert [s.target_id for s in res.suggestions] == [ACOUSTICS_ID], said
+    raw = json.dumps({"suggestions": [{"type": "add_link", "target": "N999"}]})
+    dropped = parse_review_response(raw, index, note, ctx).dropped
+    assert dropped[0]["reason"] == "unknown link target"
+
+
+def test_linked_notes_get_no_label(index):
+    ctx = build_review_context(index, index.find("Acoustics Lab"))
+    assert DLA_ID not in link_labels(ctx)
+    assert "- Drawings to Acoustics (" in render_user_message(ctx)
+
+
+def test_unreadable_review_is_asked_for_again(index):
+    class Twice:
+        calls = 0
+
+        def complete(self, system, user, max_tokens):
+            self.calls += 1
+            return "no" if self.calls == 1 else '{"summary": "ok", "suggestions": []}'
+
+    backend = Twice()
+    _, res = run_review(index, index.find("Spec Draft"), backend)
+    assert res.parsed and res.summary == "ok" and backend.calls == 2
