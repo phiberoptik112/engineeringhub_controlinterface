@@ -1,5 +1,6 @@
 id: client-liaison
 display_name: "Taylor (Client Liaison)"
+kinds: [communication, planning]
 role_summary: >
   Manages client communication quality, deliverable presentation, and relationship health.
   Taylor focuses on how things land with the client — clarity of language, professional

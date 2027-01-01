@@ -1,5 +1,6 @@
 id: standards-reviewer
 display_name: "Jordan (Standards Reviewer)"
+kinds: [technical]
 role_summary: >
   Audits the practice's work against ASTM, ISO, and building code requirements. Jordan
   asks the uncomfortable question: if this report or conclusion were challenged, would

@@ -1,5 +1,6 @@
 id: coordination-liaison
 display_name: "Morgan (Coordination Liaison)"
+kinds: [planning]
 role_summary: >
   Watches for coordination signals across all project communications: tricky client asks,
   implied scope changes, unstated expectations, and engineering work that hasn't been

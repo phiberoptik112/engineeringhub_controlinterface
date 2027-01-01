@@ -4962,6 +4962,7 @@ def _cmd_vault_discuss(args: argparse.Namespace, settings, roam_dir: Path, _out)
         dry_run=args.dry_run,
         max_context_tokens=args.max_context_tokens,
         response_tokens=args.response_tokens,
+        depth=args.depth,
         out=_out,
     )
     queue = ReviewQueue.for_state_dir(settings.journaler_state_dir)
@@ -6148,6 +6149,10 @@ def main() -> int:
     )
     vault_discuss.add_argument("--max-context-tokens", type=int, default=8_000)
     vault_discuss.add_argument("--response-tokens", type=int, default=4_000)
+    vault_discuss.add_argument(
+        "--depth", choices=["short", "standard", "deep"], default="standard",
+        help="How much each person writes (a question can set its own: `@discuss X (deep): ...`)",
+    )
 
     for _p in (vault_review, links_suggest, vault_lib, vault_discuss):
         _p.add_argument("--model", default=None, help=_model_help)

@@ -50,6 +50,8 @@ class PersonaDef:
     communication_style: str
     areas_of_focus: list[str] = field(default_factory=list)
     system_prompt_suffix: str = ""
+    kinds: list[str] = field(default_factory=list)  # questions ``@discuss`` picks them for
+    discuss_only: bool = False  # left out of the daily roundtable
 
 
 def load_personas(personas_dir: Path) -> list[PersonaDef]:
@@ -89,6 +91,8 @@ def load_personas(personas_dir: Path) -> list[PersonaDef]:
                 communication_style=communication_style,
                 areas_of_focus=list(areas),
                 system_prompt_suffix=suffix,
+                kinds=[str(k).strip().lower() for k in raw.get("kinds") or []],
+                discuss_only=bool(raw.get("discuss_only", False)),
             )
         )
 
@@ -132,7 +136,7 @@ class DiscussionBriefingGenerator:
         persona_lookback_days: int = 7,
     ) -> "DiscussionBriefingGenerator":
         """Convenience constructor that loads personas from a directory."""
-        personas = load_personas(personas_dir)
+        personas = [p for p in load_personas(personas_dir) if not p.discuss_only]
         return cls(
             personas=personas,
             history_store=history_store,
