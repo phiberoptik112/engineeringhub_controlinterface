@@ -2,8 +2,9 @@
 
 Jobs: ``vault-health``, ``note-review``, ``postmortem-due``,
 ``postmortem-patterns``, ``librarian`` (back-references for the newest journal
-topics), ``vault-label`` (local privacy labels) and ``discuss`` (``@discuss``
-questions and your replies to them).
+topics), ``vault-label`` (local privacy labels), ``discuss`` (``@discuss``
+questions and your replies to them) and ``hub-suggest`` (what agent coworkers
+would add to your hub notes).
 
 A job is one of the existing read-only vault commands run on a timer.  Each
 run writes its usual output file outside your notes and drops a ``report``
@@ -46,9 +47,10 @@ JOB_KINDS = (
     "librarian",
     "vault-label",
     "discuss",
+    "hub-suggest",
 )
 # ``vault-label`` is not here: it only ever uses the labelling model on this machine.
-LLM_JOB_KINDS = ("note-review", "postmortem-patterns", "librarian", "discuss")
+LLM_JOB_KINDS = ("note-review", "postmortem-patterns", "librarian", "discuss", "hub-suggest")
 WEEKDAYS = ("mon", "tue", "wed", "thu", "fri", "sat", "sun")
 _HOURS_RE = re.compile(r"^\s*(\d+(?:\.\d+)?)\s*h(?:ours?)?\s*$", re.IGNORECASE)
 
@@ -73,6 +75,14 @@ DEFAULT_JOBS: list[dict[str, Any]] = [
         "every": "weekly",
         "weekday": "sun",
         "at": "03:00",
+    },
+    {
+        "name": "hub-suggest",
+        "job": "hub-suggest",
+        "every": "weekly",
+        "weekday": "sun",
+        "at": "04:00",
+        "per_run": 1,
     },
 ]
 
@@ -590,6 +600,41 @@ def run_discuss_job(spec: JobSpec, ctx: JobContext) -> JobResult:
     return JobResult(not result.failed, "; ".join(lines) or "nothing to do", result.items)
 
 
+def run_hub_suggest_job(spec: JobSpec, ctx: JobContext) -> JobResult:
+    """Suggestions for the hub notes with the most new journal passages.
+
+    Options: ``per_run`` (1), ``days`` (90), ``max_context_tokens`` (12000),
+    ``response_tokens`` (4000), ``personas_dir``.
+    """
+    from engineering_hub.vault import discuss, hub_suggest
+    from engineering_hub.vault.cloud_view import _load_settings, labels_on, refresh_labels
+
+    settings = _load_settings()
+    if settings is not None and labels_on(settings) and not ctx.dry_run:
+        refresh_labels(settings, ctx.roam_dir)  # on failure new text stays withheld
+    folder = spec.options.get("personas_dir") or getattr(settings, "journaler_personas_dir", None)
+    opts = spec.options
+    lines: list[str] = []
+    result = hub_suggest.run_suggest(
+        ctx.roam_dir,
+        state_dir=ctx.state_dir,
+        out_dir=ctx.output_dir / "hub-suggestions",
+        personas=discuss.load_discussion_personas(Path(folder).expanduser() if folder else None),
+        backend_factory=ctx.backend_factory,
+        model_label=ctx.model_label,
+        limit=int(opts.get("per_run", hub_suggest.DEFAULT_LIMIT)),
+        days=int(opts.get("days", hub_suggest.DEFAULT_DAYS)),
+        dry_run=ctx.dry_run,
+        max_context_tokens=int(
+            opts.get("max_context_tokens", hub_suggest.DEFAULT_MAX_CONTEXT_TOKENS)
+        ),
+        response_tokens=int(opts.get("response_tokens", hub_suggest.DEFAULT_RESPONSE_TOKENS)),
+        now=ctx.now,
+        out=lines.append,
+    )
+    return JobResult(not result.failed, "; ".join(lines) or "nothing to do", result.items)
+
+
 def _head(path: Path, chars: int = 4000) -> str:
     try:
         return path.read_text(encoding="utf-8")[:chars]
@@ -605,6 +650,7 @@ RUNNERS: dict[str, Callable[[JobSpec, JobContext], JobResult]] = {
     "librarian": run_librarian_job,
     "vault-label": run_vault_label_job,
     "discuss": run_discuss_job,
+    "hub-suggest": run_hub_suggest_job,
 }
 
 

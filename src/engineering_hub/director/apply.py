@@ -72,7 +72,8 @@ def preview(item: ReviewItem) -> str:
     if item.kind == KIND_NOTE_CREATE:
         return f"Create this note:\n\n{item.text.strip()}\n"
     if item.kind == KIND_NOTE_APPEND:
-        return f"Add to the end of the note:\n\n{item.text.strip()}\n"
+        where = f"under '* {item.heading}' in" if item.heading else "to the end of"
+        return f"Add {where} the note:\n\n{item.text.strip()}\n"
     return item.text
 
 
@@ -82,7 +83,9 @@ def _note_text(item: ReviewItem, path: Path, before: str | None) -> tuple[str | 
     from engineering_hub.vault.writer import VaultWriter
 
     text = item.text.strip("\n") + "\n"
-    if before is not None:
+    if before is not None and item.heading:
+        text = append_under_heading_text(before, item.heading, text) or ""
+    elif before is not None:
         text = before.rstrip("\n") + "\n\n" + text
     try:
         writer = VaultWriter(Path(item.vault_root), actor=item.source, dry_run=True)

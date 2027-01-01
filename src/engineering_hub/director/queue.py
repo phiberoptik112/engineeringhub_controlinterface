@@ -6,7 +6,7 @@ Three kinds of item live here:
   wants to add to an org file, usually today's daily journal.  Nothing touches
   the file until you accept the item; see :mod:`engineering_hub.director.apply`.
 - **Note writes** (``note_create`` / ``note_append``): a new vault note, or text
-  for the end of one (``@discuss`` discussions), checked against the vault's
+  for the end of one (``@discuss`` discussions, hub suggestions), checked against the vault's
   editing rules when you accept it.
 - **Reports** (``report``): files a scheduled job wrote outside your notes
   (a health snapshot, a note review, a post-mortem pattern report).  Accepting
@@ -57,7 +57,7 @@ class ReviewItem:
     source: str  # who proposed it: "journaler.briefing", "orchestrator", "director.vault-health", ...
     title: str  # one line for the queue listing
     target: str = ""  # absolute path of the org file (journal kinds) or report file
-    heading: str = ""  # top-level heading the text goes under (journal kinds)
+    heading: str = ""  # top-level heading the text goes under (journal kinds, note_append)
     text: str = ""  # text to append / section body to upsert / report excerpt
     vault_root: str = ""  # the vault *target* is in (note kinds)
     create_journal: bool = False  # create a minimal daily journal at *target* if missing

@@ -4561,6 +4561,9 @@ def cmd_vault(args: argparse.Namespace) -> int:
     if sub == "discuss":
         return _cmd_vault_discuss(args, settings, roam_dir, _out)
 
+    if sub == "suggest":
+        return _cmd_vault_suggest(args, settings, roam_dir, _out)
+
     if sub == "eval":
         return _cmd_vault_eval(args, settings, roam_dir, _out)
 
@@ -4595,8 +4598,8 @@ def cmd_vault(args: argparse.Namespace) -> int:
 
     console.print(
         "[yellow]Usage:[/yellow] engineering-hub vault "
-        "{health|review|postmortem|links|librarian|discuss|eval|usage|export-index|db|search|embed|"
-        "label|check}"
+        "{health|review|postmortem|links|librarian|discuss|suggest|eval|usage|export-index|db|search|"
+        "embed|label|check}"
     )
     return 1
 
@@ -4970,6 +4973,41 @@ def _cmd_vault_discuss(args: argparse.Namespace, settings, roam_dir: Path, _out)
         queued = queue.add(item)
         short = queued.id[:8]
         _out(f"Queued {short}: read it with `engineering-hub director show {short}`")
+    return 1 if result.failed else 0
+
+
+def _cmd_vault_suggest(args: argparse.Namespace, settings, roam_dir: Path, _out) -> int:
+    """``vault suggest``: what agent coworkers would add to a hub note (into the queue)."""
+    from engineering_hub.director.queue import ReviewQueue
+    from engineering_hub.vault import discuss, hub_suggest
+    from engineering_hub.vault.cloud_view import labels_on, refresh_labels
+
+    backend_factory, model_label, err = _vault_backend(args, settings)
+    if err:
+        return err
+    if labels_on(settings) and not args.dry_run:
+        ok, what = refresh_labels(settings, roam_dir)
+        _out(f"Labels: {what}")
+    result = hub_suggest.run_suggest(
+        roam_dir,
+        state_dir=settings.journaler_state_dir,
+        out_dir=settings.output_dir / "hub-suggestions",
+        personas=discuss.load_discussion_personas(settings.journaler_personas_dir),
+        backend_factory=backend_factory,
+        model_label=model_label,
+        hub=args.hub or "",
+        limit=args.limit,
+        days=args.days,
+        dry_run=args.dry_run,
+        max_context_tokens=args.max_context_tokens,
+        response_tokens=args.response_tokens,
+        out=_out,
+    )
+    queue = ReviewQueue.for_state_dir(settings.journaler_state_dir)
+    for item in result.items:
+        queued = queue.add(item)
+        short = queued.id[:8]
+        _out(f"Queued {short}: {queued.title} (`engineering-hub director show {short}`)")
     return 1 if result.failed else 0
 
 
@@ -6154,7 +6192,29 @@ def main() -> int:
         help="How much each person writes (a question can set its own: `@discuss X (deep): ...`)",
     )
 
-    for _p in (vault_review, links_suggest, vault_lib, vault_discuss):
+    vault_suggest = vault_sub.add_parser(
+        "suggest",
+        help="What agent coworkers would add to your hub notes (into the review queue)",
+    )
+    vault_suggest.add_argument(
+        "--roam-dir", default=None, help="Org-roam root (default: parent of org_journal_dir)"
+    )
+    vault_suggest.add_argument(
+        "--hub", default=None, help="Only this hub: a journal name or title from Topic hubs"
+    )
+    vault_suggest.add_argument(
+        "--limit", type=int, default=1, help="Hubs to look at, most news first (default 1)"
+    )
+    vault_suggest.add_argument(
+        "--days", type=int, default=90, help="How far back to read the journal (default 90)"
+    )
+    vault_suggest.add_argument(
+        "--dry-run", action="store_true", help="List the hubs with news; no model call"
+    )
+    vault_suggest.add_argument("--max-context-tokens", type=int, default=12_000)
+    vault_suggest.add_argument("--response-tokens", type=int, default=4_000)
+
+    for _p in (vault_review, links_suggest, vault_lib, vault_discuss, vault_suggest):
         _p.add_argument("--model", default=None, help=_model_help)
 
     vault_eval = vault_sub.add_parser(

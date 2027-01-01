@@ -407,6 +407,22 @@ engineering-hub director accept 3f2a      # create discussions/<date>-<topic>_<k
 - A question runs once. Editing it makes it a new question; `--redo` runs the ones you rejected. A round is about 5 to 9 model calls, plus a retry when someone answers themself.
 - Agent-written sections and discussion notes are never read for `@discuss`, so agents can't start discussions.
 
+#### Hub suggestions: `vault suggest`
+
+Two or three personas read a hub note (a row of the vault's `## Topic hubs` table) next to the journal passages that name it, and propose new sections, missing links, lines that look out of date, and ideas that go beyond the notes. The others then agree or say what they doubt.
+
+```bash
+engineering-hub vault suggest --dry-run      # hubs with new journal passages
+engineering-hub vault suggest --hub Widget   # look at one hub now
+engineering-hub director accept 3f2a         # add one suggested section to the hub
+```
+
+- **Into the queue:** one report per hub with everything, plus one item for each new section nobody doubted. Accepting a section adds it under `* Agent suggestions` at the end of the hub. Your own text is never changed: links and out-of-date lines are only listed in the report.
+- Agents don't read `Agent suggestions` back as your notes. Move a section to where it belongs to make it yours.
+- **Checks:** a proposal is dropped when it cites no real passage, quotes words the hub doesn't contain, links to an unknown note or was made before. That shows it refers to your notes, not that it is right.
+- **Privacy:** hubs of kind `personal` are skipped. With local labels on, only cleared passages are used, even with a local model, so agents don't raise private threads on their own.
+- A hub comes up again only when new journal passages name it. One hub is about 5 to 7 model calls.
+
 #### Local privacy labels: `vault label`
 
 One journal page can mix technical and personal text, which note-level tags can't separate. With local labels, a model on your machine marks each passage `cloud` or `private` and records its kind, topics and keywords. Cloud models then see only the cleared passages.
@@ -591,7 +607,7 @@ engineeringhub_controlinterface/
 
 ## Director: Schedule and Review Queue
 
-The director runs the vault jobs on a schedule and holds agent writes to your journal in a review queue until you accept them. It never rewrites your text: accepted writes append to, or replace, a section the agent owns in today's journal, create a discussion note, or add a round to the end of one.
+The director runs the vault jobs on a schedule and holds agent writes to your journal in a review queue until you accept them. It never rewrites your text: accepted writes append to, or replace, a section the agent owns in today's journal, create a discussion note, add a round to the end of one, or add a section under `Agent suggestions` in a hub note.
 
 ```bash
 engineering-hub director status                 # jobs, last and next run, queue counts
@@ -618,8 +634,9 @@ Default jobs (override with `director.jobs`, see `config/config.example.yaml`):
 | `postmortem-due` | daily 08:00 | `outputs/director/postmortems-due-DATE.md` when something is due |
 | `note-review` | daily 02:00 | one note per run to `outputs/note-reviews/`, newest first, each note at most once in 30 days |
 | `postmortem-patterns` | weekly, Sunday 03:00 | `outputs/postmortem-reviews/` |
+| `hub-suggest` | weekly, Sunday 04:00 | `outputs/hub-suggestions/`, one report and up to a few new sections for the hub with the most news |
 
-A slot missed while the laptop sleeps runs on the next tick. Each job's output is queued as a report, so `director queue` is the one place to see what came in. `note-review`, `postmortem-patterns`, `discuss` and `librarian` need the LLM (`librarian` runs without it with `use_model: false`); they are skipped (and say so) when no backend is configured.
+A slot missed while the laptop sleeps runs on the next tick. Each job's output is queued as a report, so `director queue` is the one place to see what came in. `note-review`, `postmortem-patterns`, `discuss`, `hub-suggest` and `librarian` need the LLM (`librarian` runs without it with `use_model: false`); they are skipped (and say so) when no backend is configured.
 
 What goes through the queue when `director.queue_journal_writes` is on (the default):
 

@@ -86,6 +86,7 @@ AGENT_HEADINGS: frozenset[str] = frozenset(
         "engineering hub messages",
         "librarian",
         "timesheet",
+        "agent suggestions",
     }
 )
 # Template headings of a daily journal: their sub-headings are the topics.
