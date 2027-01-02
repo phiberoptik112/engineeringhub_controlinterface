@@ -8,8 +8,9 @@ from typing import Any
 from unittest.mock import patch
 
 import pytest
+import requests
 
-from engineering_hub.agents.backends import ToolAwareResponse, ToolCall
+from engineering_hub.agents.backends import LLMBackendError, ToolAwareResponse, ToolCall
 from engineering_hub.director.actions import ActionResult, HubActions
 from engineering_hub.director.conductor import (
     PASS_TOKEN,
@@ -18,6 +19,7 @@ from engineering_hub.director.conductor import (
     build_conductor,
     format_reply,
 )
+from engineering_hub.llm.openai_compat import OpenAICompatBackend
 
 
 class _RecordingHub(HubActions):
@@ -75,6 +77,14 @@ def test_pass_hands_message_back_to_journaler() -> None:
     reply = conductor.handle("rough day, just writing it down")
     assert reply.passed and hub.ran == []
     assert conductor._history == []  # passed turns don't enter the director's history
+
+
+@pytest.mark.parametrize("answer", [
+    _text("pass"), _text("PASS."), ToolAwareResponse(text="word " * 9, stop_reason="max_tokens"),
+])
+def test_a_sloppy_pass_or_a_runaway_answer_goes_to_the_journaler(answer) -> None:
+    conductor, hub, _ = _conductor([answer])
+    assert conductor.handle("rough day").passed and not hub.ran
 
 
 def test_read_action_runs_immediately_then_summarizes() -> None:
@@ -247,6 +257,36 @@ def test_build_conductor_survives_backend_errors() -> None:
     boom = RuntimeError("no key")
     with patch("engineering_hub.agents.backends.create_backend", side_effect=boom):
         assert build_conductor(_settings()) is None
+
+
+def test_with_local_labels_the_conductor_stays_on_this_machine() -> None:
+    local = dict(llm_local_labels=True, llm_label_model="m")
+    with patch("engineering_hub.agents.backends.create_backend",
+               side_effect=AssertionError("cloud")):
+        conductor = build_conductor(_settings(**local, llm_label_url="http://127.0.0.1:9/v1"))
+        assert isinstance(conductor, Conductor)
+        # Nothing is listening there: the Journaler model answers, not the cloud.
+        assert conductor.handle("rough day").passed
+        assert build_conductor(_settings(**local, llm_label_url="http://example.com/v1")) is None
+
+
+def test_a_local_backend_ignores_proxies_and_redirects() -> None:
+    backend = OpenAICompatBackend("http://127.0.0.1:9/v1", local_only=True, extra={"k": 1})
+    assert backend._session is not None and backend._session.trust_env is False
+    with patch.object(backend._session, "post", side_effect=requests.ConnectionError) as post:
+        with pytest.raises(LLMBackendError):
+            backend.complete("s", "u", 5)
+    assert post.call_args.kwargs["allow_redirects"] is False
+    assert post.call_args.kwargs["json"]["k"] == 1
+
+
+def test_a_lost_model_after_a_yes_still_reports_what_ran() -> None:
+    conductor, hub, backend = _conductor([_tools(("t1", "run_job", {"job": "librarian"}))])
+    conductor.handle("run the librarian")
+    with patch.object(backend, "complete_with_tools", side_effect=LLMBackendError("down")):
+        reply = conductor.handle("yes")
+    assert [name for name, _ in hub.ran] == ["run_job"] and not reply.passed
+    assert reply.actions == [("run_job", True)]
 
 
 @pytest.mark.parametrize("word", ["yes", "Y", "go ahead!", "do it", "sounds good"])

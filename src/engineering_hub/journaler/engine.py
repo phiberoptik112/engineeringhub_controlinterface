@@ -20,6 +20,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable, Iterator
 
 from engineering_hub.director.gate import gated_append
+from engineering_hub.journaler import claim_check
 from engineering_hub.journaler.org_writer import read_section_body
 from engineering_hub.memory.service import MemoryResult, MemoryService
 
@@ -169,15 +170,13 @@ def _format_relation_block(
 ) -> str:
     """Format matched daily-summary hits as a context block for the model.
 
-    The block header is phrased as an explicit instruction so the model
-    calls out the relationship in its response rather than silently using
-    the context.
+    The header leaves it to the model whether to mention the connection: most
+    matches are loose ones.
     """
     lines = [
         "### Related Past Conversation",
-        "_You have found prior Journaler sessions that are semantically related_"
-        " _to the current question.  Begin your response by explicitly noting_"
-        " _the connection — cite the date and shared topic in one sentence before answering._",
+        "_Earlier sessions that may be about the same thing. Mention one, with its date,_"
+        " _only where it adds something to your answer._",
         "",
     ]
     for hit in hits:
@@ -492,6 +491,15 @@ class ConversationalMLXBackend:
         if self._is_vlm:
             return self._chat_vlm(prompt, max_tokens)
         return self._chat_lm(prompt, max_tokens, max_thinking_tokens)
+
+    def answer_briefly(self, messages: list[dict[str, str]], max_tokens: int) -> str:
+        """One short answer without thinking, whatever the chat itself uses."""
+        before = self._enable_thinking
+        self._enable_thinking = False
+        try:
+            return self.chat(messages, max_tokens)
+        finally:
+            self._enable_thinking = before
 
     def _chat_lm(
         self, prompt: str, max_tokens: int, max_thinking_tokens: int = 0
@@ -1253,6 +1261,21 @@ class ConversationEngine:
             choice_provider=self._output_choice_provider,
         )
 
+    def _claim_note(self, message: str) -> str:
+        """What a quick check found wrong in *message*, for the answer to use."""
+        # Only the in-process model has this: no second call to a paid or shared one.
+        ask = getattr(self._backend, "answer_briefly", None)
+        if ask is None or self.focus_is_active():
+            return ""
+        mistake = claim_check.find_mistake(
+            message,
+            lambda system, user: ask(
+                [{"role": "system", "content": system}, {"role": "user", "content": user}],
+                claim_check.MAX_TOKENS,
+            ),
+        )
+        return claim_check.note_for(mistake) if mistake else ""
+
     def _run_output_policy(
         self, message: str, on_token: Callable[[str], None] | None = None
     ) -> OrchestratorResult:
@@ -1261,7 +1284,9 @@ class ConversationEngine:
         self.budget.history_tokens = self.history.total_tokens
         self._sync_loaded_files_budget()
 
-        extra_suffix = self._build_extra_suffix(message)
+        extra_suffix = "\n\n".join(
+            x for x in (self._build_extra_suffix(message), self._claim_note(message)) if x
+        )
         if extra_suffix:
             self.budget.corpus_injection_tokens = estimate_tokens(extra_suffix)
         else:

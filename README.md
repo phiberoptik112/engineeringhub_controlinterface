@@ -713,11 +713,25 @@ Director: <the review> … Saved to outputs/reviews/weekly-2026-W53.md
   which has your journal context.
 - Needs a backend that can call tools: `journaler.director_profile` (an `llm_profiles`
   name) or the global `llm_provider` (Anthropic, Ollama, the MLX server). Without one,
-  chat keeps the classifier router. Edit the conductor's instructions in `prompts/director.txt`.
+  chat keeps the classifier router.
+- The conductor reads every chat message. With `llm_privacy.local_labels: true` and no
+  `director_profile` it therefore uses `label_model` on this machine, not `llm_provider`.
+  A cloud `director_profile` still sends every message to that provider.
+- While its model can't be reached, messages go straight to the Journaler model.
+- Edit the conductor's instructions in `prompts/director.txt`.
 
 ## Journaler: Ambient Listener
 
 The Journaler is a persistent daemon that runs a local ~32B model on Apple Silicon via MLX, continuously monitors your org-roam workspace, and provides ambient awareness of your projects.
+
+### How it talks
+
+Chat is conversation first: short answers to what you said, no reports, no agent
+proposals unless you ask for work. The engineering comes out when you ask something
+technical, or when you state something that is wrong. For the second, the local model
+checks each message quickly before it answers (`journaler/claim_check.py`, about a second)
+and the answer gets what it found. Put your own prompt in `.journaler/system_prompt.txt`
+to replace the built-in one.
 
 ### How It Works
 
@@ -1287,7 +1301,7 @@ curl -X POST http://localhost:18790/chat \
 
 Tasks added with `/task` use the `- [ ] @agent:` format understood by the Orchestrator, so they will be picked up and dispatched automatically. **`/tasks commit`** writes confirmed proposals to **`pending-tasks.org`** (path: `journaler.pending_tasks_file`, default **`workspace_dir/.journaler/pending-tasks.org`**), which the Orchestrator also scans in org mode. `/agent` runs immediately and returns output in the chat turn.
 
-With **`journaler.default_task_mode: immediate`** (default), ordinary messages that describe agent work may be **classified** and **delegated inline** (no `/agent` prefix) unless you use explicit **queue** language (“run later”, “queue for tonight”, …) or **`/queue`**. With **`default_task_mode: propose`**, that auto-path is off; the model uses **`DISPATCH:`** lines and you confirm before the agent runs (interactive chat prompts **Run it? [y/N]**; HTTP `/chat` still auto-runs a `DISPATCH` after the model responds, as before). If **`code-engineer`** runs without a valid `--project` (a `code_projects` key), interactive **`journaler chat`** prompts you to pick a registered repo, type **`n`** to register a directory, or **`s`** to create a scratch git workspace under `{workspace}/scratch/`, then retries. HTTP `/chat` and the TUI accept **`/project new`** / **`/project scratch`** with arguments instead of blocking on stdin. Chat-created repos are saved to **`code_projects.local.yaml`** beside `config.yaml`.
+With **`journaler.default_task_mode: immediate`** (default), ordinary messages that describe agent work may be **classified** and **delegated inline** (no `/agent` prefix) unless you use explicit **queue** language (“run later”, “queue for tonight”, …) or **`/queue`**. With **`default_task_mode: propose`**, that auto-path is off; the model uses **`DISPATCH:`** lines and you confirm before the agent runs (interactive chat prompts **Run it? [y/N]**; HTTP `/chat` returns it as `proposed_dispatch` and runs it when the next message is a plain yes). If **`code-engineer`** runs without a valid `--project` (a `code_projects` key), interactive **`journaler chat`** prompts you to pick a registered repo, type **`n`** to register a directory, or **`s`** to create a scratch git workspace under `{workspace}/scratch/`, then retries. HTTP `/chat` and the TUI accept **`/project new`** / **`/project scratch`** with arguments instead of blocking on stdin. Chat-created repos are saved to **`code_projects.local.yaml`** beside `config.yaml`.
 
 **`/model`** and **`/model_browse`** in interactive chat reload the MLX weights but **keep the delegator’s adapter in sync**, so `/agent --backend mlx` continues to use the active checkpoint (same behavior as HTTP `/chat` for `/model`). **`/export`**, **`/open`**, **`/edit`**, bare **`/convo`** (picker), and the **`/load_browse`** / **`/agent_browse`** / **`/edit_browse`** / **`/model_browse`** TUIs are in interactive **`journaler chat`** and **`journaler tui`**; the HTTP endpoint handles **`/model`**, **`/agent`**, **`/project`**, **`/convo`** (text subcommands only, no picker), **`/tasks`**, **`/queue`**, **`/timesheet`**, and **`/skills`**. **`/convo`** switches named conversations with per-convo JSONL history; loaded files reset on switch unless you **`/convo restore-files`**. **`/history`** searches prior chat excerpts; **`/convo`** switches the active session.
 

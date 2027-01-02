@@ -10,6 +10,7 @@ and runs them with a tool-call loop on any backend that can call tools
   anything else goes back to the model as your answer.
 - Messages that need no action (journaling, chat) are passed back to the
   caller, so the Journaler's own model, which has your journal context, answers.
+  So is every message while the conductor's model can't be reached.
 
 The conductor keeps a short plain-text history of its own turns so follow-ups
 ("and the career coach too") make sense; tool calls within a turn use the
@@ -26,6 +27,7 @@ from datetime import date
 from pathlib import Path
 from typing import Any
 
+from engineering_hub.agents.backends import LLMBackendError
 from engineering_hub.director.actions import READ, ActionResult, HubActions
 
 logger = logging.getLogger(__name__)
@@ -34,6 +36,7 @@ PASS_TOKEN = "PASS"
 MAX_STEPS = 8
 HISTORY_TURNS = 6
 RESULT_CHARS_FOR_MODEL = 6000
+LOCAL_TIMEOUT = 120
 
 _YES = re.compile(
     r"^\s*(y|yes|yeah|yep|yup|sure|ok|okay|go|go ahead|do it|please do|run it|"
@@ -54,8 +57,8 @@ review queue, run director jobs, and search the vault. Pick arguments from the \
 user's words; ask one short question only when a required detail is missing.
 
 Rules:
-- If the message is journaling, reflection or conversation that needs no action, \
-reply with exactly {pass_token} and nothing else.
+- If the message is journaling, reflection, conversation or a question about \
+engineering in general, reply with exactly {pass_token} and nothing else.
 - Just call the tool. The system asks the user before anything that runs a model \
 or changes notes; don't ask for permission yourself.
 - After actions run, reply in 1-4 sentences: what ran, the key result, where the \
@@ -167,16 +170,26 @@ class Conductor:
 
     def _loop(self, messages: list[dict[str, Any]], reply: ConductorReply) -> ConductorReply:
         for step in range(self.max_steps):
-            response = self.backend.complete_with_tools(
-                system=self._system, messages=messages, tools=self._tools,
-                max_tokens=self.max_tokens,
-            )
+            try:
+                response = self.backend.complete_with_tools(
+                    system=self._system, messages=messages, tools=self._tools,
+                    max_tokens=self.max_tokens,
+                )
+            except LLMBackendError as exc:
+                logger.warning("Director: no answer from its model (%s)", exc)
+                reply.passed = not reply.actions
+                reply.text = self._fallback_text(reply) if reply.actions else ""
+                return reply
             text = (response.text or "").strip()
             if response.stop_reason != "tool_use" or not response.tool_calls:
-                if step == 0 and not reply.actions and text in ("", PASS_TOKEN):
+                # Local models write "pass" or "PASS." too, and one that ran out of room
+                # without calling a tool has nothing to run.
+                passed = text.strip(" .*`\"'").upper() in ("", PASS_TOKEN)
+                lost = response.stop_reason == "max_tokens"
+                if step == 0 and not reply.actions and (passed or lost):
                     reply.passed = True
                     return reply
-                reply.text = text if text and text != PASS_TOKEN else self._fallback_text(reply)
+                reply.text = text if text and not passed else self._fallback_text(reply)
                 return reply
 
             calls = [_Call(c.id, c.name, dict(c.arguments or {})) for c in response.tool_calls]
@@ -333,8 +346,10 @@ def load_director_prompt(prompts_dir: Path | None) -> str | None:
 def build_conductor(settings: Any, *, delegator: Any | None = None) -> Conductor | None:
     """The conductor for chat, or None when director mode is off or no tool backend.
 
-    The backend is the ``journaler.director_profile`` llm profile when set,
-    otherwise the global ``llm_provider``.  A backend without tool calling
+    The backend is the ``journaler.director_profile`` llm profile when set.
+    Without one it is the model on this machine when ``llm_privacy.local_labels``
+    is on, because it reads every chat message before anything has cleared it,
+    and otherwise the global ``llm_provider``.  A backend without tool calling
     (in-process MLX) returns None, so chat keeps the classifier router.
     """
     if not getattr(settings, "journaler_director_mode", False):
@@ -345,6 +360,14 @@ def build_conductor(settings: Any, *, delegator: Any | None = None) -> Conductor
             from engineering_hub.llm.profiles import ProfileRegistry
 
             backend = ProfileRegistry.from_settings(settings).build(profile)
+        elif getattr(settings, "llm_local_labels", False) is True:
+            from engineering_hub.llm.openai_compat import OpenAICompatBackend
+
+            backend = OpenAICompatBackend(
+                settings.llm_label_url, settings.llm_label_model, timeout=LOCAL_TIMEOUT,
+                temperature=0.0, local_only=True,
+                extra={"chat_template_kwargs": {"enable_thinking": False}},
+            )
         else:
             from engineering_hub.agents.backends import create_backend
 
