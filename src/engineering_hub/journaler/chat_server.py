@@ -96,8 +96,10 @@ _PROJECT_FLAG_RE = re.compile(r"--project\s+(\S+)", re.IGNORECASE)
 _BACKEND_FLAG_RE = re.compile(r"--backend\s+([A-Za-z0-9][\w.:-]*)", re.IGNORECASE)
 _WEB_FLAG_RE = re.compile(r"--web\b", re.IGNORECASE)
 _NO_WEB_FLAG_RE = re.compile(r"--no-web\b", re.IGNORECASE)
+# The whole message has to be a yes: "not sure where to start" is not one.
 _DISPATCH_CONFIRM_RE = re.compile(
-    r"\b(yes|yep|please|go ahead|run it|dispatch|do it|execute|start)\b",
+    r"\s*(?:(?:y|yes|yep|yeah|yup|ok|okay|sure|please|please do|sounds good|go|go ahead|"
+    r"(?:run|dispatch|do|execute|start)(?: it)?)(?:[\s,.!]+|$))+",
     re.IGNORECASE,
 )
 
@@ -193,6 +195,7 @@ def _make_handler(
         else None
     )
     conductor_lock = threading.Lock()  # one conversation; requests take turns
+    proposed: list[str] = []  # the agent run the last answer proposed, if any
 
     class Handler(BaseHTTPRequestHandler):
         def do_POST(self) -> None:
@@ -225,6 +228,19 @@ def _make_handler(
                     return
 
                 t0 = time.monotonic()
+                # A proposal stands for one message: yes runs it, anything else drops it.
+                offer = proposed.pop() if proposed else None
+                if offer and _message_confirms_dispatch(message):
+                    logger.info("Running the confirmed DISPATCH: %s", offer[:80])
+                    agent_result = run_agent_command(offer, delegator, context, engine=engine)
+                    engine.inject_turn(user=offer, assistant=agent_result)
+                    self._send_json({
+                        "response": agent_result,
+                        "agent_result": agent_result,
+                        "dispatched": True,
+                        "elapsed_seconds": round(time.monotonic() - t0, 2),
+                    })
+                    return
 
                 # Route slash commands before they reach the LLM.
                 mlow = message.lower()
@@ -403,24 +419,7 @@ def _make_handler(
                     response, dispatch_cmd = _extract_dispatch(raw_response)
                     if dispatch_cmd:
                         elapsed = time.monotonic() - t0
-                        if _message_confirms_dispatch(message):
-                            logger.info(
-                                "Executing confirmed DISPATCH sentinel from LLM: %s",
-                                dispatch_cmd[:80],
-                            )
-                            agent_result = run_agent_command(
-                                dispatch_cmd, delegator, context, engine=engine
-                            )
-                            engine.inject_turn(
-                                user=dispatch_cmd, assistant=agent_result
-                            )
-                            self._send_json({
-                                "response": response,
-                                "agent_result": agent_result,
-                                "dispatched": True,
-                                "elapsed_seconds": round(elapsed, 2),
-                            })
-                            return
+                        proposed[:] = [dispatch_cmd]
                         self._send_json({
                             "response": response,
                             "proposed_dispatch": dispatch_cmd,
@@ -555,8 +554,8 @@ def _extract_dispatch(response: str) -> tuple[str, str | None]:
 
 
 def _message_confirms_dispatch(message: str) -> bool:
-    """Return True when the latest user message explicitly confirms execution."""
-    return bool(_DISPATCH_CONFIRM_RE.search(message))
+    """Return True when the message is a yes to the proposed run and nothing else."""
+    return bool(_DISPATCH_CONFIRM_RE.fullmatch(message))
 
 
 def run_agent_command(

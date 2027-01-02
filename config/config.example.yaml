@@ -423,7 +423,9 @@ mlx_server:
 #   # can call tools (Anthropic, Ollama, the MLX server); otherwise chat keeps the
 #   # classifier router. Prompt: prompts/director.txt
 #   director_mode: false
-#   director_profile: null          # optional llm_profiles name for the conductor
+#   director_profile: null          # optional llm_profiles name for the conductor. It
+#                                   # reads every chat message; with local_labels on, the
+#                                   # default is label_model on this machine
 #
 #   # HuggingFace model ID for the local MLX model.
 #   # Optional: if omitted, Journaler falls back to mlx.model_path then to a built-in default.

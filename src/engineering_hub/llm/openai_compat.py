@@ -18,6 +18,7 @@ import json
 import logging
 import os
 from dataclasses import dataclass, field
+from functools import partial
 from typing import Any
 
 import requests
@@ -68,6 +69,8 @@ class OpenAICompatBackend:
     ``host`` is the API base, e.g. ``http://localhost:8080/v1`` for llama-server
     or ``http://localhost:8000/v1`` for oMLX.  ``api_key_env`` names an
     environment variable holding a bearer token, for servers that want one.
+    ``local_only`` refuses any host but this machine.  ``extra`` is added to
+    every request.
     """
 
     def __init__(
@@ -79,6 +82,8 @@ class OpenAICompatBackend:
         top_p: float | None = None,
         reasoning_effort: str | None = None,
         api_key_env: str | None = None,
+        local_only: bool = False,
+        extra: dict[str, Any] | None = None,
     ) -> None:
         self._host = host.rstrip("/")
         self._model = model
@@ -87,6 +92,15 @@ class OpenAICompatBackend:
         self._top_p = top_p
         self._reasoning_effort = reasoning_effort
         self._api_key_env = api_key_env
+        self._extra = dict(extra or {})
+        self._session: requests.Session | None = None
+        if local_only:
+            from engineering_hub.vault.sensitivity import require_loopback
+
+            require_loopback(host)
+            # No proxy from the environment: it could carry a message off this machine.
+            self._session = requests.Session()
+            self._session.trust_env = False
         self.last_usage: dict[str, int] = {}
         self.last_thinking: str = ""
         self.last_stop_reason = ""
@@ -114,9 +128,13 @@ class OpenAICompatBackend:
             payload["top_p"] = self._top_p
         if self._reasoning_effort:
             payload["reasoning_effort"] = self._reasoning_effort
+        payload.update(self._extra)
         url = f"{self._host}/chat/completions"
+        # A redirect could leave this machine too.
+        post = partial(self._session.post, allow_redirects=False) if self._session \
+            else requests.post
         try:
-            resp = requests.post(url, json=payload, headers=self._headers(), timeout=self._timeout)
+            resp = post(url, json=payload, headers=self._headers(), timeout=self._timeout)
         except requests.ConnectionError as exc:
             raise LLMBackendError(
                 f"Cannot reach the model server at {self._host}. Is llama-server/oMLX running?",
