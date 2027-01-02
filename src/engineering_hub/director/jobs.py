@@ -568,7 +568,8 @@ def run_discuss_job(spec: JobSpec, ctx: JobContext) -> JobResult:
     """Run ``@discuss`` questions and replies; each round is one queue item.
 
     Options: ``per_run`` (2), ``max_context_tokens`` (8000),
-    ``response_tokens`` (4000), ``depth`` (short, standard or deep), ``personas_dir``.
+    ``response_tokens`` (4000), ``depth`` (short, standard or deep), ``panel`` (false:
+    start with one or two people), ``personas_dir``.
     """
     from engineering_hub.vault import discuss
     from engineering_hub.vault.cloud_view import _load_settings, labels_on, refresh_labels
@@ -594,6 +595,7 @@ def run_discuss_job(spec: JobSpec, ctx: JobContext) -> JobResult:
         ),
         response_tokens=int(spec.options.get("response_tokens", discuss.DEFAULT_RESPONSE_TOKENS)),
         depth=str(spec.options.get("depth", discuss.DEFAULT_DEPTH)),
+        panel=bool(spec.options.get("panel", False)),
         now=ctx.now,
         out=lines.append,
     )
