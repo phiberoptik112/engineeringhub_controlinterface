@@ -32,6 +32,7 @@ import re
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta
+from itertools import zip_longest
 from pathlib import Path
 from typing import Any
 
@@ -71,6 +72,7 @@ DEFAULT_RESPONSE_TOKENS = 4_000
 NAMED_PASSAGES = 12
 MATCHED_PASSAGES = 6
 LINK_TARGETS = 25
+HUB_SHARE = 0.2  # of the prompt, for the text of a hub too long to show whole
 PER_PERSON = 4
 
 TYPES = {
@@ -79,7 +81,9 @@ TYPES = {
     "outdated": "Looks out of date",
     "idea": "Ideas beyond your notes",
 }
-_BLOCK_KEY_RE = re.compile(r"^\W*(TYPE|TITLE|WHERE|WHY|TEXT)\b\W*?:\W*?\s*(.*)$")
+_BLOCK_KEY_RE = re.compile(
+    r"^\W*(TYPE|TITLE|WHERE|WHY|TEXT|Title|Where|Why|Text)\b\W*?:\W*?\s*(.*)$"
+)
 # The type on a line of its own, without its label.
 _BARE_TYPE_RE = re.compile(r"^\W*(section|link|outdated|idea)\W*\n(?=\W*TITLE\b)", re.M | re.I)
 _VERDICT_RE = re.compile(r"^\W*S(\d+)\W+(agree|doubt)\b\W*(.*)$", re.IGNORECASE)
@@ -240,6 +244,36 @@ def _link_targets(index: VaultIndex, hub: Hub, near: list[Passage]) -> dict[str,
     return {f"N{i}": usable[p] for i, p in enumerate(picked, 1)}
 
 
+def _hub_view(hub: Hub, lib: Library, passages: list[Passage], room: int) -> str:
+    """The hub's text, or for a long one the parts closest to *passages*.
+
+    A model given pages of hub note quotes them back as news, and given only the
+    first pages calls missing what comes later.
+    """
+    body = _note_text(hub.note)
+    if len(body) <= room:
+        return body
+    parts = [p for p in lib.passages if p.path == hub.note.path]
+    ranked: list[list[int]] = []  # per passage: the parts that share its words, best first
+    for p in passages:
+        query = lib.query_terms(Topic("part", p.heading, p.heading.rsplit(" › ", 1)[-1], p.text))
+        scores = {h.pid: lib.bm25(h.pid, query)[0] for h in parts}
+        ranked.append([i for i in sorted(scores, key=lambda i: -scores[i]) if scores[i] > 0])
+    wanted = [i for row in zip_longest(*ranked) for i in row if i is not None]
+    # Headings as they are in the note: any other label comes back as words to link.
+    blocks = {p.pid: "\n".join([*(f"{'*' * n} {h}" for n, h in
+                                  enumerate(p.heading.split(" › "), 1) if h), p.text])
+              for p in parts}
+    shown: set[int] = set()
+    for pid in dict.fromkeys(wanted):  # every passage's best part before anyone's second
+        if len(blocks[pid]) <= room:
+            shown.add(pid)
+            room -= len(blocks[pid]) + 2
+    note = (f"(A long note: {len(shown)} of its {len(parts)} parts, those closest to the passages "
+            "below. Don't call something missing because it isn't shown here.)")
+    return "\n\n".join([note, *(blocks[p.pid] for p in parts if p.pid in shown)])
+
+
 def build_context(index: VaultIndex, hub: Hub, lib: Library, made: list[str], today: date,
                   max_tokens: int) -> HubContext:
     budget = max_tokens * CHARS_PER_TOKEN
@@ -255,9 +289,7 @@ def build_context(index: VaultIndex, hub: Hub, lib: Library, made: list[str], to
     outline = "\n".join(
         f"{'  ' * (h.level - 1)}- {h.title}" for h in hub.note.headings if h.title
     )[: int(budget * 0.1)]
-    body, room = _note_text(hub.note), int(budget * 0.45)
-    if len(body) > room:
-        body = body[:room] + "\n(The note goes on. Only its first part is shown here.)"
+    body = _hub_view(hub, lib, list(picked.values()), int(budget * HUB_SHARE))
     parts = [
         f"HUB NOTE ({hub.title}), also called {', '.join(hub.names)}",
         f"ITS OUTLINE:\n{outline or '(no headings)'}",
@@ -356,7 +388,7 @@ def parse_proposals(raw: str) -> list[dict[str, str]]:
     for line in raw.split("\n"):
         # TEXT is free text, so only a new TYPE ends it.
         if (m := _BLOCK_KEY_RE.match(line)) and (label != "TEXT" or m[1] == "TYPE"):
-            label = m[1]
+            label = m[1].upper()
             if label == "TYPE" or not blocks:
                 blocks.append({})
             blocks[-1][label] = m[2].strip()

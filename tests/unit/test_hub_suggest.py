@@ -303,6 +303,37 @@ def test_only_passages_about_the_hub_reach_the_prompt(tmp_path: Path) -> None:
     assert "gizmo" in {n.display_title for n in ctx.targets.values()}
 
 
+def test_a_long_hub_shows_the_parts_near_the_passages_under_their_own_headings(
+    tmp_path: Path,
+) -> None:
+    filler = "".join(f"* Part {i}\n{f'word{i} ' * 60}\n" for i in range(40))
+    for rel, text in {
+        "CLAUDE.md": FILES["CLAUDE.md"],
+        "projects/widget.org": _note(HUB, "widget_testbed", f"{filler}* Seals\n** Leak log\n"
+                                     "The gasket leak was 3 dB.\n"),
+        "journal/2026-12-15.org": FILES["journal/2026-12-15.org"],
+    }.items():
+        (tmp_path / rel).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / rel).write_text(text, encoding="utf-8")
+    index, table = VaultIndex.build(tmp_path), read_topic_hubs(tmp_path)
+    lib = Library(index)
+    hubs = find_hubs(index, table, lib, SuggestState(tmp_path / "none"), NOW.date())
+    hub = next(h for h in hubs if h.title == "widget_testbed")
+    text = build_context(index, hub, lib, [], NOW.date(), 1_000).text
+    # The last part of the note is the one the journal is about.
+    assert "* Seals\n** Leak log\nThe gasket leak was 3 dB." in text
+    assert "word3 word3" not in text and "- Part 3\n" in text  # still in the outline
+    assert "of its 41 parts" in text
+    whole = build_context(index, hub, lib, [], NOW.date(), 40_000).text
+    assert "word3 word3" in whole and "A long note" not in whole
+
+
+def test_labels_in_title_case_are_read() -> None:
+    assert parse_proposals("TYPE: section\nTitle: A\nWhy: b\nText:\n- one\nWhy: two") == [
+        {"TYPE": "section", "TITLE": "A", "WHY": "b", "TEXT": "- one\nWhy: two"}
+    ]
+
+
 def test_a_type_without_its_label_is_read_and_a_word_in_the_draft_is_not() -> None:
     raw = "section\nTITLE: A\nWHY: b\nTEXT:\n- one\n\n**idea**\nTITLE: C\nTEXT:\nsection\ntwo"
     assert parse_proposals(raw) == [
