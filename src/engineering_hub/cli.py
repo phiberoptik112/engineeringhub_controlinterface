@@ -5084,6 +5084,7 @@ def _cmd_vault_discuss(args: argparse.Namespace, settings, roam_dir: Path, _out)
         max_context_tokens=args.max_context_tokens,
         response_tokens=args.response_tokens,
         depth=args.depth,
+        panel=args.panel,
         out=_out,
     )
     queue = ReviewQueue.for_state_dir(settings.journaler_state_dir)
@@ -6308,6 +6309,10 @@ def main() -> int:
     vault_discuss.add_argument(
         "--depth", choices=["short", "standard", "deep"], default="standard",
         help="How much each person writes (a question can set its own: `@discuss X (deep): ...`)",
+    )
+    vault_discuss.add_argument(
+        "--panel", action="store_true",
+        help="Bring in everyone from the start (for one question: `@discuss X (panel): ...`)",
     )
 
     vault_suggest = vault_sub.add_parser(

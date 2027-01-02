@@ -84,6 +84,8 @@ class Fake:
             return '{"ids": ["nora-id", "sam-id", "made-up"]}'
         if system.startswith("Check"):
             return "NO ERRORS"
+        if system.startswith("Decide"):
+            return "SAY IT: yes"
         if system.startswith("Summarize"):
             return json.dumps({"agree": ["Loss matters [P1]"], "questions": ["Which seal?"],
                                "unsupported": ["Sam: a deadline"]})
@@ -157,7 +159,7 @@ def test_finds_your_questions_only(vault: Path) -> None:
 def test_round_trip_to_a_linked_note_and_a_second_round(vault: Path, labels) -> None:
     before = {p: p.read_text() for p in vault.rglob("*.org")}
     cloud = Fake()
-    r, _, items, queue = _run(vault, cloud)
+    r, _, items, queue = _run(vault, cloud, panel=True)
     assert len(items) == 1 and not r.failed
     assert {p: p.read_text() for p in vault.rglob("*.org")} == before  # nothing until accepted
     assert SECRET not in "".join(cloud.prompts)
@@ -379,7 +381,9 @@ def test_deep_answers_get_more_room() -> None:
 def test_answering_yourself_is_asked_again() -> None:
     backend = Script(You=["View.", "View.", "Sam, I agree with Nora.", "Nora, I agree.",
                           "**Nora:** Sam, no."])
-    talk = hold_discussion(_job(["sam", "nora"]), Context("notes", {}, ""), TEAM, backend, 100)
+    talk = hold_discussion(
+        _job(["sam", "nora"]), Context("notes", {}, ""), TEAM, backend, 100, panel=True
+    )
     assert talk.responses == {"sam": "Nora, I agree.", "nora": "Sam, no."}
     assert sum("A first try" in u for _, u in backend.calls) == 1
 
@@ -392,7 +396,7 @@ def test_possible_errors_open_the_note_and_reach_the_wrap_up(vault: Path) -> Non
 
     def run(reply: str) -> tuple[str, Script]:
         backend = Script(Check=reply, Pick='{"ids": ["sam-id", "nora-id"]}')
-        _, _, items, queue = _run(vault, backend, redo=True)
+        _, _, items, queue = _run(vault, backend, redo=True, panel=True)
         queue.resolve(items[0], REJECTED)
         return items[0].text, backend
 
@@ -443,3 +447,102 @@ def test_shipped_roles_cover_every_kind_and_new_ones_stay_out_of_the_roundtable(
     ids = {p.id for p in table._personas}
     assert ids == {p.id for p in people} - {"story-partner", "product-designer",
                                              "software-engineer"}
+
+
+# ------------------------------------------------------------------ one or two people first
+
+CTX = Context("notes", {}, "")
+PICK = '{"kinds": ["technical"], "ids": ["sam", "nora"]}'
+
+
+def _small(second: str, names=(), worth: str = "SAY IT: yes", team=TEAM, **job):
+    backend = Script(Pick=PICK, You=["Up.", second, "More."], Decide=worth,
+                     Summarize='{"agree": ["x"], "unsupported": ["a deadline"]}')
+    the_job = _job(names)
+    for k, v in job.items():
+        setattr(the_job, k, v)
+    return hold_discussion(the_job, CTX, team, backend, 100), backend
+
+
+def test_a_talk_starts_with_one_answer_and_one_colleague() -> None:
+    talk, backend = _small("VERDICT: ADD\nSeal it first.")
+    assert talk.positions == {"sam": "Up.", "nora": "Seal it first."}
+    assert not talk.panel and not talk.responses and set(talk.wrap) == {"unsupported"}
+    assert "Sam (Engineer) ANSWERED:\nUp." in backend.calls[2][1]
+
+
+@pytest.mark.parametrize(
+    ("second", "worth"),
+    [("VERDICT: NOTHING", "SAY IT: yes"), ("**VERDICT: ADD**\nPadding.", "SAY IT: no")],
+)
+def test_the_second_person_can_stay_quiet(second: str, worth: str) -> None:
+    talk, _ = _small(second, worth=worth)
+    assert talk.positions == {"sam": "Up."} and [p.id for p in talk.personas] == ["sam", "nora"]
+    text = discuss.render_round(_job(), talk, CTX, model="m", local=True, now=NOW)
+    assert "Nora read the answer and had nothing to add." in text and "** Nora" not in text
+    assert text.index("** Sam") < text.index("** Said without support")
+
+
+def test_a_disagreement_brings_in_a_third_and_they_answer_each_other() -> None:
+    team = [*TEAM, Persona("jo", "Jo (Standards)", "coupler standards", kinds=["technical"])]
+    talk, _ = _small("VERDICT: DISAGREE\nNo, down.", worth="SAY IT: no", team=team)
+    assert talk.panel and talk.joined == "Jo" and talk.positions["nora"] == "No, down."
+    assert set(talk.responses) == {"sam", "nora", "jo"} and talk.wrap["agree"] == ["x"]
+    text = discuss.render_round(_job(), talk, CTX, model="m", local=True, now=NOW)
+    assert "Nora disagreed with Sam, so Jo joined." in text
+
+
+def test_people_you_named_speak_and_nobody_joins_them() -> None:
+    talk, backend = _small("VERDICT: ADD\nPoint.", names=["sam", "nora"], worth="SAY IT: no")
+    assert talk.positions["nora"] == "Point."
+    assert not any(s.startswith(("Pick", "Decide")) for s, _ in backend.calls)
+    talk, _ = _small("VERDICT: DISAGREE\nNo.", names=["sam", "nora"])
+    assert set(talk.responses) == {"sam", "nora"} and not talk.joined
+
+
+def test_you_can_ask_for_the_panel_and_it_lasts(vault: Path, labels) -> None:
+    (vault / "journal/2026-12-15.org").write_text(
+        f":PROPERTIES:\n:ID: {DAY}\n:END:\n#+title: 2026-12-15\n* Thoughts\n"
+        "@discuss Widget (panel, short): why?\n@discuss Widget (sam, nora, alex): how?\n"
+        "@discuss Widget (sam): when?\n",
+        encoding="utf-8",
+    )
+    jobs = find_requests(VaultIndex.build(vault), PEOPLE)
+    assert [(j.topic, j.depth, j.panel) for j in jobs] == [
+        ("Widget", "short", True), ("Widget", "", True), ("Widget", "", False),
+    ]
+    _, _, items, queue = _run(vault, Fake(), limit=1)
+    path = _accept(queue, items[0])
+    assert ":DISCUSS_SIZE: panel" in path.read_text()
+    path.write_text(path.read_text() + "Because.\n", encoding="utf-8")
+    cloud = Fake()
+    _run(vault, cloud, limit=1)
+    assert any("YOUR COWORKERS SAID" in p for p in cloud.prompts)
+
+
+def test_a_reply_can_turn_to_someone_by_name(vault: Path, labels) -> None:
+    _, _, items, queue = _run(vault, Fake())
+    path = _accept(queue, items[0])
+    assert ":DISCUSS_PERSONAS: nora-id sam-id" in path.read_text()
+    path.write_text(path.read_text() + "I asked Nora before.\nSam, would you?\n", encoding="utf-8")
+    job = discuss.find_replies(VaultIndex.build(vault), {}, PEOPLE)[0]
+    assert job.names == ["sam-id", "nora-id"] and not job.panel
+    path.write_text(path.read_text() + "(panel)\n", encoding="utf-8")
+    assert discuss.find_replies(VaultIndex.build(vault), {}, PEOPLE)[0].panel
+
+
+def test_flags_do_not_bury_a_short_talk() -> None:
+    talk, _ = _small("VERDICT: NOTHING")
+    talk.corrections = [f"claim {n}" for n in range(5)]
+    text = discuss.render_round(_job(), talk, CTX, model="m", local=True, now=NOW)
+    assert "possibly wrong: 5" in text and "The first 3 of 5" in text and "claim 3" not in text
+    assert text.index("possibly wrong") < text.index("** Sam") < text.index("** Possible errors")
+    talk.panel = True
+    text = discuss.render_round(_job(), talk, CTX, model="m", local=True, now=NOW)
+    assert text.index("** Possible errors") < text.index("** Sam") and "claim 4" in text
+
+
+def test_a_story_is_not_held_to_the_notes() -> None:
+    backend = Script()
+    talk = hold_discussion(_job(["remy"]), CTX, TEAM, backend, 100)
+    assert talk.wrap == {} and len(backend.calls) == 1

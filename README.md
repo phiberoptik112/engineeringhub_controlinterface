@@ -382,9 +382,14 @@ Write a question in a journal or project note, on its own line:
 @discuss Widget: is the coupling loss worth measuring again?
 @discuss Widget (sam, nora): which model would you trust here?
 @discuss Widget (deep): what would a second version look like?
+@discuss Widget (panel): is this worth another year?
 ```
 
-Two or three personas (from `personas/`, or up to three you name) read the topic's home note, recent journal passages and the best keyword matches. Each answers on its own, then responds to the others, and a wrap-up lists agreements, disagreements, questions for you and next steps, with links to the passages cited. It also lists claims your notes don't back up. When someone technical takes part, a separate call looks for wrong physics, math and standards, and the note opens with the possible errors it found. Both checks are made by the model too, and a small local model often gets them wrong, so treat a discussion as opinions to test, not as findings.
+A talk starts small, like asking a colleague. One persona (from `personas/`) reads the topic's home note, recent journal passages and the best keyword matches, and answers you. A second reads that answer and speaks only to disagree or to add something you would act on; otherwise the note says they had nothing to add. The note links the passages cited and lists claims your notes don't back up.
+
+The full panel comes in when the two disagree, when you write `(panel)` or name three people, or for a whole run with `--panel` (`panel: true` on the nightly job). On a disagreement a third person joins, unless you chose the people. Everyone then responds to the others, and a wrap-up lists agreements, disagreements, questions for you and next steps.
+
+When someone technical takes part, a separate call looks for wrong physics, math and standards, and the note lists the possible errors it found: first in a panel, after the talk in a small one, which shows the top three and says how many there were. Both checks are made by the model too, and a small local model often gets them wrong, so treat a discussion as opinions to test, not as findings.
 
 Without names, the model says what kind of help the question asks for (`technical`, `software`, `design`, `creative`, `communication` or `planning`), and the people are held to that through `kinds:` in their persona file. `discuss_only: true` keeps a persona out of the journaler's daily roundtable.
 
@@ -402,9 +407,9 @@ engineering-hub vault discuss             # run now (the director also does this
 engineering-hub director accept 3f2a      # create discussions/<date>-<topic>_<key>.org
 ```
 
-- **Reply** under `Your reply` in the note, or in a journal passage that links to it. The next run adds a round, again through the queue.
+- **Reply** under `Your reply` in the note, or in a journal passage that links to it. The next run adds a round, again through the queue. The same people answer; start a line with a name (`Nora, what about the seal?`) to turn to that person first, or write `(panel)` for everyone.
 - **Privacy:** with local labels on, a cloud model gets cleared passages only. If your question or reply is not cleared, that round runs on the local labelling model with the full notes. A new note made that way is tagged `private`, which keeps it from cloud models for good.
-- A question runs once. Editing it makes it a new question; `--redo` runs the ones you rejected. A round is about 5 to 9 model calls, plus a retry when someone answers themself.
+- A question runs once. Editing it makes it a new question; `--redo` runs the ones you rejected. A small round is about 4 to 6 model calls, a panel 7 to 11.
 - Agent-written sections and discussion notes are never read for `@discuss`, so agents can't start discussions.
 
 #### Hub suggestions: `vault suggest`
